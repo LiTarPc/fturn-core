@@ -26,15 +26,8 @@ import (
 var version = "dev"
 
 func main() {
-	for _, arg := range os.Args[1:] {
-		if arg == "-version" || arg == "--version" {
-			v := version
-			if v != "dev" && !strings.HasPrefix(v, "v") {
-				v = "v" + v
-			}
-			fmt.Println(v)
-			return
-		}
+	if printVersion(os.Args[1:]) {
+		return
 	}
 
 	args := resolveSubArgs(os.Args[1:])
@@ -101,6 +94,21 @@ func main() {
 		logRunError(logger, err)
 		os.Exit(1)
 	}
+}
+
+func printVersion(args []string) bool {
+	for _, arg := range args {
+		if arg != "-version" && arg != "--version" {
+			continue
+		}
+		v := version
+		if v != "dev" && !strings.HasPrefix(v, "v") {
+			v = "v" + v
+		}
+		fmt.Println(v)
+		return true
+	}
+	return false
 }
 
 func logRunError(logger logx.Logger, err error) {
