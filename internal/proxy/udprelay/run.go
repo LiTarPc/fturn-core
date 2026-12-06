@@ -10,11 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/logx"
-	"github.com/LiTarPc/fturn-core/internal/proxy/allocpace"
-	"github.com/LiTarPc/fturn-core/internal/safego"
-	"github.com/LiTarPc/fturn-core/internal/stats"
-	"github.com/LiTarPc/fturn-core/internal/transport/dtlsdial"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/safego"
+	"github.com/samosvalishe/free-turn-proxy/internal/stats"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/dtlsdial"
 )
 
 // AuthHandler определяет интерфейс взаимодействия с провайдером при ошибках авторизации.
@@ -26,21 +25,25 @@ type AuthHandler interface {
 	BackoffUntilUnix() int64
 }
 
-// Params содержит конфигурацию подключения к TURN и параметры обфускации.
+// Params содержит способ подъёма потока и параметры обфускации.
 type Params struct {
-	Host         string
-	Port         string
-	TransportUDP bool
+	Dial         DialFunc
 	Profile      string
 	ObfKey       []byte
 	ObfTiming    time.Duration
-	GetCreds     GetCredsFunc
 	ClientID     string
 	TrafficStats *stats.Stats
-	OnBackoff    func(time.Time)
 }
 
 const streamStartBarrier = 20 * time.Second
+
+type NopAuth struct{}
+
+func (NopAuth) IsAuthError(error) bool   { return false }
+func (NopAuth) HandleAuthError(int) bool { return false }
+func (NopAuth) ResetErrors(int)          {}
+func (NopAuth) DropCredentials(int)      {}
+func (NopAuth) BackoffUntilUnix() int64  { return 0 }
 
 // ErrFatal возвращается при фатальных ошибках провайдера, требующих остановки клиента.
 var ErrFatal = errors.New("udprelay: fatal error")
@@ -53,21 +56,6 @@ type Deps struct {
 	ConnectedStreams *atomic.Int32
 	OnTURNServer     func(ip net.IP)
 	fatalCh          chan error
-	allocPace        *allocpace.Pacer
-}
-
-type nopAuth struct{}
-
-func (nopAuth) IsAuthError(error) bool   { return false }
-func (nopAuth) HandleAuthError(int) bool { return false }
-func (nopAuth) ResetErrors(int)          {}
-func (nopAuth) DropCredentials(int)      {}
-func (nopAuth) BackoffUntilUnix() int64  { return 0 }
-func (d *Deps) auth() AuthHandler {
-	if d.Auth == nil {
-		return nopAuth{}
-	}
-	return d.Auth
 }
 
 func (d *Deps) log() logx.Logger {
@@ -108,7 +96,6 @@ func Run(ctx context.Context, dtlsDialer *dtlsdial.Dialer, auth AuthHandler, log
 		ConnectedStreams: connectedStreams,
 		OnTURNServer:     onTURNServer,
 		fatalCh:          fatalCh,
-		allocPace:        allocpace.New(allocpace.DefaultInterval),
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -138,7 +125,7 @@ func Run(ctx context.Context, dtlsDialer *dtlsdial.Dialer, auth AuthHandler, log
 	inboundChan := make(chan *Packet, inboundQueueCap)
 	wg := sync.WaitGroup{}
 	wg.Go(deps.guard(func() {
-		if err := runListener(runCtx, listenConn, &activeLocalPeer, inboundChan, logger); err != nil && runCtx.Err() == nil {
+		if err := runListener(runCtx, listenConn, &activeLocalPeer, inboundChan); err != nil && runCtx.Err() == nil {
 			deps.fatal(err)
 		}
 	}))

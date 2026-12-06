@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/config"
-	"github.com/LiTarPc/fturn-core/internal/logx"
-	"github.com/LiTarPc/fturn-core/internal/netconn"
-	"github.com/LiTarPc/fturn-core/internal/tunnel"
-	"github.com/LiTarPc/fturn-core/internal/tunnel/awg"
-	"github.com/LiTarPc/fturn-core/internal/tunnel/bind"
-	"github.com/LiTarPc/fturn-core/internal/tunnel/wgconf"
+	"github.com/samosvalishe/free-turn-proxy/internal/config"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/netconn"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/awg"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/bind"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/wgconf"
 )
 
 // TunnelSnapshot - срез состояния userspace-туннеля.
@@ -119,9 +119,6 @@ func buildTunnel(cfg *config.Client, logger logx.Logger) (*tunnelParts, *tunnel.
 		logger.Warnf("tunnel: mode=wg, параметры AmneziaWG из конфига игнорируются")
 		tunCfg.Amnezia = tunnel.AmneziaParams{}
 	}
-	if err := tunCfg.ValidateRelay(); err != nil {
-		return nil, nil, err
-	}
 	for i := range tunCfg.Peers {
 		tunCfg.Peers[i].Endpoint = ""
 	}
@@ -169,6 +166,7 @@ func StartTunnel(configJSON string, tunFD int) error {
 		awg.CloseTUNFD(tunFD)
 		return errors.New("already running")
 	}
+	waitFinishingLocked()
 	return startLocked(configJSON, tunFD, true)
 }
 
@@ -192,6 +190,7 @@ func StartDirectTunnel(wgText string, mtu int, tunFD int) error {
 		awg.CloseTUNFD(tunFD)
 		return errors.New("already running")
 	}
+	waitFinishingLocked()
 
 	cfg, err := directConfig(wgText, mtu)
 	if err != nil {
@@ -268,8 +267,12 @@ func (l *live) fillRatesAt(s *Snapshot, now time.Time) {
 	defer l.rateMu.Unlock()
 
 	if dt := now.Sub(l.prevAt).Seconds(); !l.prevAt.IsZero() && dt > 0 {
-		s.TxRate = int64(math.Round(float64(s.TxTotal-l.prevTx) / dt))
-		s.RxRate = int64(math.Round(float64(s.RxTotal-l.prevRx) / dt))
+		if dTx := s.TxTotal - l.prevTx; dTx > 0 {
+			s.TxRate = int64(math.Round(float64(dTx) / dt))
+		}
+		if dRx := s.RxTotal - l.prevRx; dRx > 0 {
+			s.RxRate = int64(math.Round(float64(dRx) / dt))
+		}
 	}
 	l.prevTx, l.prevRx, l.prevAt = s.TxTotal, s.RxTotal, now
 }

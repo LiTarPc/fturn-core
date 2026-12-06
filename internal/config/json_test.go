@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/transport/kcpmux"
-	"github.com/LiTarPc/fturn-core/internal/uri"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/kcpmux"
+	"github.com/samosvalishe/free-turn-proxy/internal/uri"
 )
 
 const minimalJSON = `{"peer":"1.2.3.4:5000","vk":{"links":["https://vk.ru/call/join/CODE"]}}`
@@ -34,7 +34,7 @@ func TestParseClientJSONAppliesFields(t *testing.T) {
 		"clientId": "abc",
 		"turn":  {"n": 3, "transport": "udp"},
 		"proxy": {"listen": "127.0.0.1:1080"},
-		"vk":    {"links": ["A", "B"], "streamsPerCred": 4, "manualCaptcha": true, "platform": "mobile"},
+		"vk":    {"links": ["A", "B"], "streamsPerCred": 4, "platform": "mobile"},
 		"obf":   {"profile": "rtpopus3", "key": "` + testObfKey + `"},
 		"dns":   {"mode": "doh", "servers": ["1.1.1.1", "8.8.8.8"]},
 		"log":   {"debug": true}
@@ -50,7 +50,7 @@ func TestParseClientJSONAppliesFields(t *testing.T) {
 	if c.Proxy.Listen != "127.0.0.1:1080" {
 		t.Errorf("Proxy = %+v", c.Proxy)
 	}
-	if len(c.VK.Links) != 2 || c.VK.Platform != PlatformMobile || !c.VK.ManualCaptcha {
+	if len(c.VK.Links) != 2 || c.VK.Platform != PlatformMobile || c.VK.StreamsPerCred != 4 {
 		t.Errorf("VK = %+v", c.VK)
 	}
 	if c.Obf.Profile != ObfProfileRTPOpus3 || len(c.Obf.Key) != 32 {

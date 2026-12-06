@@ -21,14 +21,15 @@ func TestRoundTrip(t *testing.T) {
 				Mode:           "tcp",
 				ObfProfile:     "rtpopus",
 				ObfKey:         "d823fa",
+				ObfTimingMs:    20,
 				N:              16,
 				StreamsPerCred: 8,
 				ClientID:       "abc123",
 				Listen:         "127.0.0.1:9000",
 				DNSMode:        "doh",
 				DNSServers:     "1.1.1.1,8.8.8.8",
-				ManualCaptcha:  true,
 				Comment:        "MyServer",
+				VKLink:         "https://vk.ru/call/join/abc",
 			},
 		},
 		{
@@ -46,6 +47,16 @@ func TestRoundTrip(t *testing.T) {
 				Provider: "vk",
 				Peer:     "1.2.3.4:56000",
 				Comment:  "Сервер РФ",
+			},
+		},
+		{
+			name: "with wg conf",
+			cfg: &Config{
+				Version:  currentVersion,
+				Provider: "vk",
+				Peer:     "1.2.3.4:56000",
+				Comment:  "VPN Server",
+				WGConf:   "[Interface]\nPrivateKey = test\n[Peer]\nPublicKey = test\n",
 			},
 		},
 	}

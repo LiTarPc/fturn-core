@@ -6,8 +6,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-
-	"github.com/LiTarPc/fturn-core/internal/transport/limits"
 )
 
 // DefaultMTU - безопасный MTU для WireGuard поверх TURN без фрагментации.
@@ -38,7 +36,11 @@ type Config struct {
 	Amnezia    AmneziaParams
 }
 
+// MinHeaderProtectionPadding - минимум S1-S4, из которого AWG берёт nonce для защиты заголовка.
+const MinHeaderProtectionPadding = 12
+
 // AmneziaParams содержит параметры обфускации протокола AmneziaWG.
+// Range-поля пустые либо в формате "N" / "LO-HI".
 type AmneziaParams struct {
 	Jc   int
 	Jmin int
@@ -55,6 +57,17 @@ type AmneziaParams struct {
 	H4 string
 
 	I [5]string
+
+	// AWG 3+.
+	HeaderProtectionKey    Key
+	ContentPaddingAddition string
+	RekeyAfterTime         string
+	RekeyTimeout           string
+	RejectAfterTime        string
+	KeepaliveTimeout       string
+	MaxHandshakeAttempts   string
+	RandomTrailers         bool
+	DisableCookies         bool
 }
 
 func (p AmneziaParams) Enabled() bool { return p != AmneziaParams{} }
@@ -96,10 +109,13 @@ func (p AmneziaParams) validate() error {
 	if !p.Enabled() {
 		return nil
 	}
-	// Параметры junk (Jc, Jmin, Jmax) должны задаваться совместно.
+	// Параметры junk (Jc, Jmin, Jmax) должны задаваться совместно и быть неотрицательными.
 	junk := []int{p.Jc, p.Jmin, p.Jmax}
 	set := 0
 	for _, v := range junk {
+		if v < 0 {
+			return errors.New("tunnel: amnezia junk params must not be negative")
+		}
 		if v > 0 {
 			set++
 		}
@@ -115,10 +131,40 @@ func (p AmneziaParams) validate() error {
 			return errors.New("tunnel: amnezia padding must not be negative")
 		}
 	}
+	return p.validateAWG3()
+}
+
+func (p AmneziaParams) validateAWG3() error {
+	ranges := []struct {
+		name string
+		val  string
+	}{
+		{"H1", p.H1}, {"H2", p.H2}, {"H3", p.H3}, {"H4", p.H4},
+		{"ContentPaddingAddition", p.ContentPaddingAddition},
+		{"RekeyAfterTime", p.RekeyAfterTime},
+		{"RekeyTimeout", p.RekeyTimeout},
+		{"RejectAfterTime", p.RejectAfterTime},
+		{"KeepaliveTimeout", p.KeepaliveTimeout},
+		{"MaxHandshakeAttempts", p.MaxHandshakeAttempts},
+	}
+	for _, r := range ranges {
+		if err := ValidateRange(r.val); err != nil {
+			return fmt.Errorf("tunnel: amnezia %s: %w", r.name, err)
+		}
+	}
+	if p.HeaderProtectionKey.IsZero() {
+		return nil
+	}
+	// Защита заголовка берёт nonce из crypto-паддинга, короткого ей не хватает.
+	for _, v := range []int{p.S1, p.S2, p.S3, p.S4} {
+		if v < MinHeaderProtectionPadding {
+			return fmt.Errorf("tunnel: amnezia HeaderProtectionKey requires S1-S4 >= %d", MinHeaderProtectionPadding)
+		}
+	}
 	return nil
 }
 
-// ValidateRange проверяет формат диапазона ("N" или "LO-HI"); пустая строка - не задан.
+// ValidateRange проверяет формат диапазона AWG ("N" или "LO-HI"); пустая строка - не задан.
 func ValidateRange(s string) error {
 	if s == "" {
 		return nil
@@ -137,23 +183,6 @@ func ValidateRange(s string) error {
 	}
 	if high < low {
 		return fmt.Errorf("upper bound %d below lower %d", high, low)
-	}
-	return nil
-}
-
-// ValidateRelay enforces the payload limit of existing TURN/DTLS relay servers.
-// Direct WG/AWG mode can use a different MTU and does not call this method.
-func (c *Config) ValidateRelay() error {
-	if c.MTU <= 0 || c.MTU > limits.TunnelMTU {
-		return fmt.Errorf("tunnel: relay MTU must be 1..%d", limits.TunnelMTU)
-	}
-	p := c.Amnezia
-	padded := (c.MTU + 15) &^ 15
-	if p.S4 > limits.UDPApplication-32-padded {
-		return fmt.Errorf("tunnel: MTU and AWG S4 exceed relay payload %d", limits.UDPApplication)
-	}
-	if p.Jmax > limits.UDPApplication || p.S1 > limits.UDPApplication-148 || p.S2 > limits.UDPApplication-92 || p.S3 > limits.UDPApplication-64 {
-		return fmt.Errorf("tunnel: AWG junk/padding exceeds relay payload %d", limits.UDPApplication)
 	}
 	return nil
 }

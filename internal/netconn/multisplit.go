@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/randx"
+	"github.com/samosvalishe/free-turn-proxy/internal/randx"
 )
 
 // MultiSplitWriteConn разбивает первый Write ClientHello на несколько TCP-сегментов, разрезая SNI.
@@ -75,9 +75,6 @@ func sniSplitOffsets(start, end int) []int {
 		third := l / 3
 		c1 := start + 1 + randx.Intn(third)   // [start+1, start+third]
 		c2 := end - third + randx.Intn(third) // [end-third, end-1]
-		if c2 <= c1 {
-			c2 = c1 + 1
-		}
 		return []int{c1, c2}
 	}
 }

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/tunnel"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel"
 )
 
 func validClient() *Client {

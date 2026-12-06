@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/logx"
-	"github.com/LiTarPc/fturn-core/internal/session"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/session"
 )
 
 const (
@@ -17,12 +17,17 @@ const (
 )
 
 // EventSink - приёмник событий сессии, реализуемый хостом (Java/ObjC).
-// OnLog может вызываться конкурентно; методы не должны блокировать исполнение.
+// Методы не должны блокировать исполнение.
 type EventSink interface {
+	OnCaptcha(url string, manual bool)
 	OnState(state string, streams, total int, errMsg string)
 	OnLog(level, msg string, unixMillis int64)
-	// OnCaptcha передаёт URL для решения капчи вручную (пустой url - закрыть окно).
-	OnCaptcha(url string)
+	// OnVKAuthRequired сигнализирует о необходимости входа в учётную запись VK
+	// (нет кук или сессия истекла). Хост передаёт куки через SetVKSession или
+	// отменяет ожидание через CancelVKAuth.
+	OnVKAuthRequired()
+	// OnVKCookiesUpdated передаёт обновлённую строку Cookie после ротации Set-Cookie.
+	OnVKCookiesUpdated(cookies string)
 }
 
 var sink atomic.Pointer[EventSink]
@@ -43,9 +48,15 @@ func currentSink() EventSink {
 	return nil
 }
 
-func emitCaptcha(url string) {
+func emitVKAuthRequired() {
 	if s := currentSink(); s != nil {
-		s.OnCaptcha(url)
+		s.OnVKAuthRequired()
+	}
+}
+
+func emitVKCookiesUpdated(cookies string) {
+	if s := currentSink(); s != nil {
+		s.OnVKCookiesUpdated(cookies)
 	}
 }
 
@@ -68,7 +79,9 @@ type sinkLogger struct {
 func (l *sinkLogger) write(level, format string, v ...any) {
 	msg := fmt.Sprintf(format, v...)
 	now := time.Now()
-	l.buf.append(now.Format("15:04:05") + " [" + level + "] " + msg)
+	if !logBufOff.Load() {
+		l.buf.append(now.Format("15:04:05") + " [" + level + "] " + msg)
+	}
 	if s := currentSink(); s != nil {
 		s.OnLog(level, msg, now.UnixMilli())
 	}
@@ -84,21 +97,8 @@ func (l *sinkLogger) Warnf(format string, v ...any)  { l.write(LevelWarn, format
 func (l *sinkLogger) Errorf(format string, v ...any) { l.write(LevelError, format, v...) }
 func (l *sinkLogger) DebugEnabled() bool             { return l.debug }
 
-// BrowserPowSink is optional and does not change the existing EventSink ABI.
-// A non-empty URL requests PoW capture only; an empty URL closes that page.
-type BrowserPowSink interface{ OnBrowserPow(url string) }
-
-var powSink atomic.Pointer[BrowserPowSink]
-
-func SetBrowserPowSink(s BrowserPowSink) {
-	if s == nil {
-		powSink.Store(nil)
-	} else {
-		powSink.Store(&s)
-	}
-}
-func emitBrowserPow(uri string) {
-	if p := powSink.Load(); p != nil {
-		(*p).OnBrowserPow(uri)
+func emitCaptcha(url string, manual bool) {
+	if s := currentSink(); s != nil {
+		s.OnCaptcha(url, manual)
 	}
 }

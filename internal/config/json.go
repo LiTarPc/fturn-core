@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/uri"
+	"github.com/samosvalishe/free-turn-proxy/internal/uri"
 )
 
 // ClientJSON - JSON-схема конфигурации клиента (gomobile).
@@ -43,17 +43,15 @@ type turnJSON struct {
 }
 
 type proxyJSON struct {
+	Bond   bool   `json:"bond,omitempty"`
 	Mode   string `json:"mode"`
 	Listen string `json:"listen"`
 }
 
 type vkJSON struct {
-	AutoCaptcha     *bool    `json:"autoCaptcha,omitempty"`
-	Links           []string `json:"links"`
-	StreamsPerCred  int      `json:"streamsPerCred"`
-	ManualCaptcha   bool     `json:"manualCaptcha"`
-	AdvancedCaptcha bool     `json:"advancedCaptcha"`
-	Platform        string   `json:"platform"`
+	Links          []string `json:"links"`
+	StreamsPerCred int      `json:"streamsPerCred"`
+	Platform       string   `json:"platform"`
 }
 
 type obfJSON struct {
@@ -136,11 +134,8 @@ func defaultClientJSON() ClientJSON {
 		Proxy: proxyJSON{Mode: r.Mode, Listen: r.Listen},
 		KCP:   kcpJSONFrom(r.KCP),
 		VK: vkJSON{
-			StreamsPerCred:  r.StreamsPerCred,
-			ManualCaptcha:   r.ManualCaptcha,
-			AutoCaptcha:     &r.AutoCaptcha,
-			AdvancedCaptcha: r.AdvancedCaptcha,
-			Platform:        r.Platform,
+			StreamsPerCred: r.StreamsPerCred,
+			Platform:       r.Platform,
 		},
 		Obf: obfJSON{
 			Profile:  r.ObfProfile,
@@ -171,15 +166,13 @@ func (j ClientJSON) toRaw() raw {
 		StreamsPerCred: j.VK.StreamsPerCred,
 		Transport:      j.TURN.Transport,
 		Mode:           j.Proxy.Mode,
+		Bond:           j.Proxy.Bond,
 
 		ObfProfile: j.Obf.Profile,
 		ObfKey:     j.Obf.Key,
 		ObfTiming:  time.Duration(j.Obf.TimingMs) * time.Millisecond,
 
-		ManualCaptcha:   j.VK.ManualCaptcha,
-		AutoCaptcha:     j.VK.AutoCaptcha == nil || *j.VK.AutoCaptcha,
-		AdvancedCaptcha: j.VK.AdvancedCaptcha,
-		Platform:        j.VK.Platform,
+		Platform: j.VK.Platform,
 
 		DNSMode:    j.DNS.Mode,
 		DNSServers: strings.Join(j.DNS.Servers, ","),

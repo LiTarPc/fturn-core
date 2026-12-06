@@ -6,9 +6,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/LiTarPc/fturn-core/internal/transport/kcpmux"
-	"github.com/LiTarPc/fturn-core/internal/uri"
-	"github.com/LiTarPc/fturn-core/internal/wire/rtpopus"
+	"github.com/samosvalishe/free-turn-proxy/internal/uri"
+	"github.com/samosvalishe/free-turn-proxy/internal/wire/rtpopus"
 )
 
 const uriScheme = "freeturn://"
@@ -41,42 +40,46 @@ func ParseClient(args []string, errOut io.Writer) (*Client, error) {
 	fs.StringVar(&r.Turn, "turn", r.Turn, "IP TURN-сервера; override creds провайдера")
 	fs.StringVar(&r.Port, "port", r.Port, "порт TURN-сервера; override creds провайдера")
 	fs.StringVar(&r.Listen, "listen", r.Listen, "локальный ip:port для WireGuard/Xray клиента")
-	fs.StringVar(&r.Provider, "provider", r.Provider, "источник TURN-реквизитов: мессенджер")
-	fs.StringVar(&r.Link, "link", r.Link, "(устарел) одна ссылка на звонок мессенджера; используйте -links")
-	fs.StringVar(&r.Links, "links", r.Links, "ссылки на звонки мессенджера через запятую")
+	fs.StringVar(&r.Provider, "provider", r.Provider, "источник потоков: vk | workspace | direct (напрямую на -peer)")
+	fs.StringVar(&r.Link, "link", r.Link, "(устарел) одна ссылка VK Calls, используйте -links")
+	fs.StringVar(&r.Links, "links", r.Links, "ссылки VK Calls через запятую: https://vk.ru/call/join/...,https://vk.ru/call/join/...")
 	fs.StringVar(&r.Peer, "peer", r.Peer, "адрес сервера на VPS, host:port; обязательно")
-	fs.IntVar(&r.N, "n", r.N, "число параллельных TURN-потоков")
+	fs.IntVar(&r.N, "n", r.N, "число параллельных потоков; 0 - по провайдеру (vk 12, direct 1)")
 	fs.StringVar(&r.Transport, "transport", r.Transport, "транспорт до TURN-реле: tcp | udp")
 	fs.StringVar(&r.Mode, "mode", r.Mode, "режим туннеля: udp (WireGuard) | tcp (Xray/sing-box)")
+	fs.BoolVar(&r.Bond, "bond", r.Bond, "объединять сессии для одного TCP-соединения; только -mode tcp")
 	fs.StringVar(&r.ObfProfile, "obf-profile", r.ObfProfile, "wire-профиль обфускации: none | rtpopus | rtpopus2 | rtpopus3; должен совпадать с сервером")
 	fs.StringVar(&r.ObfKey, "obf-key", r.ObfKey, "ключ для -obf-profile != none: 32 байта hex (64 символа)")
 	fs.BoolVar(&r.GenObfKey, "gen-obf-key", r.GenObfKey, "напечатать новый -obf-key и выйти")
 	fs.DurationVar(&r.ObfTiming, "obf-timing", r.ObfTiming, "межпакетная задержка для RTP-мимикрии (напр. 20ms); 0=выкл")
-	fs.IntVar(&r.StreamsPerCred, "streams-per-cred", r.StreamsPerCred, "TURN-потоков на один кеш реквизитов мессенджера")
+	fs.IntVar(&r.StreamsPerCred, "streams-per-cred", r.StreamsPerCred, "TURN-потоков на один кеш VK-creds; только -provider vk")
 	fs.BoolVar(&r.Debug, "debug", r.Debug, "подробные debug-логи")
-	fs.BoolVar(&r.ManualCaptcha, "manual-captcha", r.ManualCaptcha, "ручная captcha мессенджера в браузере вместо автоматической")
-	fs.BoolVar(&r.AutoCaptcha, "auto-captcha", r.AutoCaptcha, "automatically solve captcha; false selects manual-only mode")
-	fs.BoolVar(&r.AdvancedCaptcha, "advanced-captcha", r.AdvancedCaptcha, "capture browser PoW before automatic captcha solving (opt-in)")
-	fs.StringVar(&r.Platform, "platform", r.Platform, "класс устройства для авторизации: desktop | mobile")
+	fs.StringVar(&r.VKCookiesFile, "vk-cookies-file", r.VKCookiesFile, "путь к файлу с куками VK или vk_session.json; иначе сохранённая сессия или VK_COOKIES; только -provider vk")
+	fs.StringVar(&r.Platform, "platform", r.Platform, "класс устройства профиля VK-auth: desktop | mobile; только -provider vk")
 	fs.StringVar(&r.DNSMode, "dns-mode", r.DNSMode, "резолвер клиента: plain | doh | auto")
 	fs.StringVar(&r.DNSServers, "dns-servers", r.DNSServers, "свои UDP/53 DNS через запятую: ip[:port][,ip[:port]...]")
 	fs.StringVar(&r.ClientID, "client-id", r.ClientID, "уникальный ID клиента (автогенерация если не задан)")
 	fs.StringVar(&r.SubURL, "sub", r.SubURL, "URL подписки (sub.md) для получения списка серверов")
 	fs.BoolVar(&r.Routes, "routes", r.Routes, "автоматическое управление маршрутами к TURN-серверам; требует прав администратора")
-	kcp := registerKCPFlags(fs, r.KCP)
+	registerKCPFlags(fs, &r.KCP)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
 
 	if fs.NArg() > 0 && strings.HasPrefix(fs.Arg(0), uriScheme) {
-		u, err := uri.Parse(fs.Arg(0))
+		link := fs.Arg(0)
+		// flag прекращает разбор на первом аргументе без дефиса: флаги после ссылки
+		// (`client freeturn://... -link ...`) остались бы неразобранными в хвосте.
+		if err := fs.Parse(fs.Args()[1:]); err != nil {
+			return nil, err
+		}
+		u, err := uri.Parse(link)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse freeturn:// URI: %w", err)
 		}
 		r.applyURI(u)
 	}
-	r.KCP = kcp.profile()
 
 	c, err := assemble(r)
 	if err != nil {
@@ -108,8 +111,8 @@ func ParseServer(args []string, errOut io.Writer) (*Server, error) {
 	obfTiming := fs.Duration("obf-timing", 0, "межпакетная задержка для RTP-мимикрии (напр. 10ms); 0=выкл")
 	debug := fs.Bool("debug", false, "подробные debug-логи")
 	clientsFile := fs.String("clients-file", "", "путь к файлу clients.json для авторизации по Client ID")
-	smuxProfile := fs.String("smux-profile", string(def.Smux.Profile), "server->client smux: low (8KiB, latency) | medium (16KiB, balanced) | high (32KiB, throughput)")
-	kcp := registerKCPFlags(fs, def.KCP.Profile)
+	kcpProfile := def.KCP.Profile
+	registerKCPFlags(fs, &kcpProfile)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -119,9 +122,6 @@ func ParseServer(args []string, errOut io.Writer) (*Server, error) {
 	case ModeUDP, ModeTCP:
 	default:
 		return nil, fmt.Errorf("invalid -mode value %q: must be %s | %s", *mode, ModeUDP, ModeTCP)
-	}
-	if err := kcpmux.ValidateSmuxProfile(kcpmux.SmuxProfile(*smuxProfile)); err != nil {
-		return nil, err
 	}
 
 	s := &Server{
@@ -136,8 +136,7 @@ func ParseServer(args []string, errOut io.Writer) (*Server, error) {
 			Connect: *connect,
 		},
 		Log:         LogOpts{Debug: *debug},
-		KCP:         KCPOpts{Profile: kcp.profile()},
-		Smux:        SmuxOpts{Profile: kcpmux.SmuxProfile(*smuxProfile)},
+		KCP:         KCPOpts{Profile: kcpProfile},
 		ClientsFile: *clientsFile,
 	}
 

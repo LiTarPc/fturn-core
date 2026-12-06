@@ -1,8 +1,9 @@
 package config
 
 import (
-	"github.com/LiTarPc/fturn-core/internal/transport/kcpmux"
-	"github.com/LiTarPc/fturn-core/internal/tunnel"
+	"github.com/samosvalishe/free-turn-proxy/internal/client/dnsdial"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/kcpmux"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel"
 )
 
 const (
@@ -14,15 +15,16 @@ const (
 )
 
 const (
-	DNSModePlain = "plain"
-	DNSModeDoH   = "doh"
-	DNSModeAuto  = "auto"
+	DNSModePlain = dnsdial.DNSModePlain
+	DNSModeDoH   = dnsdial.DNSModeDoH
+	DNSModeAuto  = dnsdial.DNSModeAuto
 )
 
 const (
 	DefaultListen         = "127.0.0.1:9000"
-	DefaultStreams        = 10
-	DefaultStreamsPerCred = 5
+	DefaultStreams        = 12
+	DefaultDirectStreams  = 1
+	DefaultStreamsPerCred = 12
 	DefaultTransport      = TransportTCP
 	DefaultMode           = ModeUDP
 	DefaultDNSMode        = DNSModeAuto
@@ -37,13 +39,11 @@ func defaultRaw() raw {
 	return raw{
 		Listen:         DefaultListen,
 		Provider:       DefaultProvider,
-		N:              DefaultStreams,
 		StreamsPerCred: DefaultStreamsPerCred,
 		Transport:      DefaultTransport,
 		Mode:           DefaultMode,
 		ObfProfile:     string(DefaultObfProfile),
 		Platform:       string(DefaultPlatform),
-		AutoCaptcha:    true,
 		DNSMode:        DefaultDNSMode,
 		Routes:         false,
 		TunnelMode:     string(tunnel.ModeNone),
@@ -67,6 +67,5 @@ func ServerDefaults() Server {
 		Obf:   ObfOpts{Profile: DefaultObfProfile},
 		Proxy: ProxyOpts{Mode: ProxyModeUDP, Listen: DefaultServerListen},
 		KCP:   KCPOpts{Profile: kcpmux.DefaultProfile()},
-		Smux:  SmuxOpts{Profile: kcpmux.DefaultSmuxProfile()},
 	}
 }

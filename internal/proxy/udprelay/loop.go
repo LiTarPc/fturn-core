@@ -9,19 +9,26 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/clientsdb"
-	"github.com/LiTarPc/fturn-core/internal/netconn"
-	"github.com/LiTarPc/fturn-core/internal/provider"
-	"github.com/LiTarPc/fturn-core/internal/randx"
-	"github.com/LiTarPc/fturn-core/internal/transport/limits"
-	"github.com/LiTarPc/fturn-core/internal/transport/turndial"
-	"github.com/LiTarPc/fturn-core/internal/wire"
-	"github.com/LiTarPc/fturn-core/internal/wire/shape"
+	"github.com/cbeuw/connutil"
+	"github.com/samosvalishe/free-turn-proxy/internal/clientsdb"
+	"github.com/samosvalishe/free-turn-proxy/internal/provider"
+	"github.com/samosvalishe/free-turn-proxy/internal/randx"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/turndial"
+	"github.com/samosvalishe/free-turn-proxy/internal/wire"
+	"github.com/samosvalishe/free-turn-proxy/internal/wire/shape"
 )
 
 // errPairRecycled - пару свернул TURN-цикл (аллокация мертва), а не сеть: сетевой
 // backoff тут только удлиняет простой.
 var errPairRecycled = errors.New("udprelay: stream pair recycled")
+
+const (
+	pipeBufLimit = 256 << 10
+	// maxDatagramLen - бюджет локальной датаграммы (WG/AWG) по всей цепочке, как у сервера.
+	maxDatagramLen = 2048
+	// maxRecordLen - та же датаграмма в DTLS-записи: заголовок с CID, явный nonce, тег GCM.
+	maxRecordLen = maxDatagramLen + 64
+)
 
 // streamPair связывает DTLS-сессию с аллокацией, поверх которой она поднята. Смерть
 // аллокации обязана ронять DTLS: у новой аллокации другой relayed-адрес, а миграция
@@ -30,42 +37,25 @@ var errPairRecycled = errors.New("udprelay: stream pair recycled")
 type streamPair struct {
 	pipe   net.PacketConn
 	cancel context.CancelFunc
-	ready  chan struct{}
-	result <-chan error
 }
 
 // DTLSLoop поддерживает и перезапускает DTLS-соединение для указанного streamID.
 func DTLSLoop(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, listenConn net.PacketConn, inboundChan <-chan *Packet, connchan chan<- streamPair, okchan chan<- struct{}, streamID int) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			err := oneDTLS(ctx, deps, params, peer, listenConn, inboundChan, connchan, okchan, streamID)
+	for ctx.Err() == nil {
+		err := oneDTLS(ctx, deps, params, peer, listenConn, inboundChan, connchan, okchan, streamID)
+		var wait time.Duration
+		switch {
+		case err == nil, errors.Is(err, errPairRecycled):
 			// Пара пересоздаётся под новую аллокацию - TURN-цикл уже держит свою паузу.
-			if errors.Is(err, errPairRecycled) {
-				continue
-			}
-			if err != nil && time.Now().Unix() < deps.auth().BackoffUntilUnix() && errors.Is(err, context.DeadlineExceeded) {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(time.Duration(1+randx.Intn(2)) * time.Second):
-				}
-				continue
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				delay := time.Duration(10+randx.Intn(20)) * time.Second
-				deps.log().Warnf("[STREAM %d] DTLS cycle ended: cause=%v retry_in=%s", streamID, err, delay)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
-			}
+			continue
+		case time.Now().Unix() < deps.Auth.BackoffUntilUnix() && errors.Is(err, context.DeadlineExceeded):
+			wait = time.Duration(1+randx.Intn(2)) * time.Second
+		default:
+			wait = time.Duration(10+randx.Intn(20)) * time.Second
+			deps.log().Warnf("[STREAM %d] DTLS: %v - повтор через %s", streamID, err, wait)
+		}
+		if !sleepCtx(ctx, wait) {
+			return
 		}
 	}
 }
@@ -79,56 +69,59 @@ func TURNLoop(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr
 			return
 		case pair = <-connchan:
 		}
-		if !deps.allocPace.Wait(ctx) {
-			pair.cancel()
-			return
-		}
-		err := oneTURN(ctx, deps, params, peer, pair, streamID)
+		err := oneTURN(ctx, deps, params, peer, pair.pipe, streamID)
+		// Аллокация кончилась - DTLS поверх неё сервер больше не адресует (см. streamPair).
 		pair.cancel()
-		// DTLS closes its PacketConn before Dial returns its typed handshake
-		// error. Keep that primary cause instead of the secondary pipe EOF.
-		if errors.Is(err, net.ErrClosed) && pair.result != nil {
-			select {
-			case primary := <-pair.result:
-				if primary != nil && !errors.Is(primary, context.Canceled) {
-					err = fmt.Errorf("DTLS session: %w", primary)
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
 		if ctx.Err() != nil {
 			return
 		}
+		if err == nil {
+			continue
+		}
 		if errors.Is(err, provider.ErrFatalNoStreams) {
+			deps.log().Errorf("[STREAM %d] Fatal provider error. Shutting down application.", streamID)
 			deps.fatal(err)
 			return
 		}
-		delay := 2 * time.Second
-		if d := turndial.RetryAfter(err); d > 0 {
-			delay = d + time.Duration(randx.Intn(2000))*time.Millisecond
-			if params.OnBackoff != nil {
-				params.OnBackoff(time.Now().Add(delay))
-			}
-		}
-		if errors.Is(err, provider.ErrBackoffActive) {
-			delay = 60 * time.Second
-			if until := deps.auth().BackoffUntilUnix(); until > 0 {
-				delay = max(time.Until(time.Unix(until, 0)), 5*time.Second)
-			}
-		}
-		transport := "tcp"
-		if params.TransportUDP {
-			transport = "udp"
-		}
-		deps.log().Warnf("[STREAM %d] UDP TURN cycle ended: relay_mode=udp turn_transport=%s cause=%v retry_in=%s", streamID, transport, err, delay)
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !sleepCtx(ctx, turnRetryDelay(deps, streamID, err)) {
 			return
-		case <-timer.C:
 		}
+	}
+}
+
+// turnRetryDelay: пауза провайдера важнее собственной - ретрай в её середине только
+// продлевает локаут. Задержки свои, не tcprelay: UDP-пара дешевле TCP-стека.
+func turnRetryDelay(deps *Deps, streamID int, err error) time.Duration {
+	switch {
+	case errors.Is(err, turndial.ErrAllocQuota):
+		wait := turndial.QuotaBackoff()
+		deps.log().Warnf("[STREAM %d] квота аллокаций занята - пауза %s", streamID, wait)
+		return wait
+	case errors.Is(err, provider.ErrBackoffActive):
+		lockoutEnd := deps.Auth.BackoffUntilUnix()
+		if lockoutEnd <= 0 {
+			deps.log().Warnf("[STREAM %d] Backing off for 60 seconds (provider requests wait)", streamID)
+			return 60 * time.Second
+		}
+		if d := time.Until(time.Unix(lockoutEnd, 0)); d > 0 {
+			return d
+		}
+		return 5 * time.Second
+	default:
+		deps.log().Errorf("[STREAM %d] %s", streamID, err)
+		return 2 * time.Second
+	}
+}
+
+// sleepCtx: false - ctx отменён раньше.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -144,54 +137,37 @@ func oneDTLS(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr,
 	return err
 }
 
-func dtlsSession(dtlsctx context.Context, dtlscancel context.CancelFunc, deps *Deps, params *Params, peer *net.UDPAddr, listenConn net.PacketConn, inboundChan <-chan *Packet, connchan chan<- streamPair, okchan chan<- struct{}, streamID int) (err error) {
-	select {
-	case <-time.After(time.Duration(randx.Intn(400)+100) * time.Millisecond):
-	case <-dtlsctx.Done():
+func dtlsSession(dtlsctx context.Context, dtlscancel context.CancelFunc, deps *Deps, params *Params, peer *net.UDPAddr, listenConn net.PacketConn, inboundChan <-chan *Packet, connchan chan<- streamPair, okchan chan<- struct{}, streamID int) error {
+	if !sleepCtx(dtlsctx, time.Duration(randx.Intn(400)+100)*time.Millisecond) {
 		return dtlsctx.Err()
 	}
 
-	ready := make(chan struct{})
-	result := make(chan error, 1)
-	defer func() { result <- err }()
-	conn1, conn2 := netconn.PacketPipe(limits.Datagram, 256)
-	stopPipe := context.AfterFunc(dtlsctx, func() { _ = conn1.Close(); _ = conn2.Close() })
-	defer stopPipe()
+	conn1, conn2 := connutil.LimitedAsyncPacketPipe(pipeBufLimit)
 	defer func() { _ = conn1.Close() }()
 	defer func() { _ = conn2.Close() }()
 	// Ровно один раз: пара строго 1:1, иначе следующая аллокация села бы на DTLS, который
 	// уже сворачивают. Отдаём до handshake - его пакеты идут через эту же аллокацию.
 	select {
-	case connchan <- streamPair{pipe: conn2, cancel: dtlscancel, ready: ready, result: result}:
+	case connchan <- streamPair{pipe: conn2, cancel: dtlscancel}:
 	case <-dtlsctx.Done():
 		return dtlsctx.Err()
 	}
-	// Authorization and Allocate have their own cancellation/budgets. They
-	// must finish before a DTLS semaphore slot or handshake budget is used.
-	select {
-	case <-ready:
-	case <-dtlsctx.Done():
-		return dtlsctx.Err()
+	dtlsConn, err := deps.DTLSDialer.Dial(dtlsctx, conn1, peer)
+	if err != nil {
+		return fmt.Errorf("failed to connect DTLS: %w", err)
 	}
-	dtlsRaw, err1 := deps.DTLSDialer.Dial(dtlsctx, conn1, peer)
-	if err1 != nil {
-		return fmt.Errorf("failed to connect DTLS: %w", err1)
-	}
-	var dtlsConn net.Conn = dtlsRaw
 	defer func() {
 		_ = dtlsConn.Close()
-		deps.log().Infof("[STREAM %d] Closed DTLS connection", streamID)
+		deps.log().Debugf("[STREAM %d] Closed DTLS connection", streamID)
 	}()
+	deps.log().Debugf("[STREAM %d] Established DTLS connection", streamID)
 
-	if err := clientsdb.WriteClientStream(dtlsConn, params.ClientID, clientsdb.ModeUDP, streamID); err != nil {
+	if err := clientsdb.WriteClientID(dtlsctx, dtlsConn, params.ClientID, clientsdb.ModeUDP); err != nil {
 		return fmt.Errorf("failed to write client ID: %w", err)
 	}
-	if deps.ConnectedStreams != nil {
-		deps.ConnectedStreams.Add(1)
-		defer deps.ConnectedStreams.Add(-1)
-	}
-	deps.auth().ResetErrors(streamID)
-	deps.log().Infof("[STREAM %d] Established DTLS connection: client hello sent; stream is ready", streamID)
+	// Аллокация без DTLS ещё не может передавать пользовательский трафик.
+	deps.ConnectedStreams.Add(1)
+	defer deps.ConnectedStreams.Add(-1)
 	if okchan != nil {
 		select {
 		case okchan <- struct{}{}:
@@ -200,31 +176,14 @@ func dtlsSession(dtlsctx context.Context, dtlscancel context.CancelFunc, deps *D
 	}
 
 	forwardDone := make(chan struct{})
-	forwardError := make(chan error, 1)
-	defer func() { _ = dtlsConn.Close(); <-forwardDone }()
 	go func() {
 		defer close(forwardDone)
-		var buf [2048]byte
-		for {
-			n, err := dtlsConn.Read(buf[:])
-			if err != nil {
-				forwardError <- fmt.Errorf("DTLS receive: %w", err)
-				return
-			}
-			addr := deps.ActiveLocalPeer.Load()
-			if addr == nil {
-				continue
-			}
-			netAddr, ok := addr.(net.Addr)
-			if !ok {
-				continue
-			}
-			_, writeErr := listenConn.WriteTo(buf[:n], netAddr)
-			if writeErr != nil {
-				forwardError <- fmt.Errorf("local UDP write: %w", writeErr)
-				return
-			}
-		}
+		forwardToLocal(dtlsConn, listenConn, deps.ActiveLocalPeer)
+	}()
+	// Закрываем dtlsConn перед ожиданием горутины, чтобы не писать в listenConn после выхода.
+	defer func() {
+		_ = dtlsConn.Close()
+		<-forwardDone
 	}()
 
 	for {
@@ -232,12 +191,7 @@ func dtlsSession(dtlsctx context.Context, dtlscancel context.CancelFunc, deps *D
 		case <-dtlsctx.Done():
 			return dtlsctx.Err()
 		case <-forwardDone:
-			select {
-			case err := <-forwardError:
-				return err
-			default:
-				return errors.New("DTLS receiver stopped")
-			}
+			return errors.New("DTLS connection closed by remote peer")
 		case pkt := <-inboundChan:
 			_, err := dtlsConn.Write(pkt.Data[:pkt.N])
 			packetPool.Put(pkt)
@@ -248,143 +202,168 @@ func dtlsSession(dtlsctx context.Context, dtlscancel context.CancelFunc, deps *D
 	}
 }
 
-// oneTURN owns all forwarding goroutines until they have stopped and the
-// allocation has received a bounded deletion attempt.
-func oneTURN(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, pair streamPair, streamID int) (err error) {
-	pipe := pair.pipe
-	stream, err := DialTURN(ctx, params.Host, params.Port, params.TransportUDP, peer, streamID, params.GetCreds, deps.log())
-	if err != nil {
-		if deps.auth().IsAuthError(err) {
-			deps.auth().HandleAuthError(streamID)
+func forwardToLocal(dtlsConn net.Conn, listenConn net.PacketConn, activeLocalPeer *atomic.Value) {
+	var buf [maxDatagramLen]byte
+	for {
+		n, err := dtlsConn.Read(buf[:])
+		if err != nil {
+			return
 		}
-		return fmt.Errorf("connect to TURN: %w", err)
+		addr, ok := activeLocalPeer.Load().(net.Addr)
+		if !ok {
+			continue
+		}
+		if _, err := listenConn.WriteTo(buf[:n], addr); err != nil {
+			return
+		}
 	}
-	relay := stream.Relay
+}
+
+func oneTURN(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, conn2 net.PacketConn, streamID int) error {
+	codec, err := wire.NewClientCodec(params.Profile, params.ObfKey)
+	if err != nil {
+		return fmt.Errorf("OBF init: %w", err)
+	}
+	stream, derr := params.Dial(ctx, streamID)
+	if derr != nil {
+		if deps.Auth.IsAuthError(derr) {
+			deps.Auth.HandleAuthError(streamID)
+		}
+		return fmt.Errorf("connect to TURN server: %w", derr)
+	}
+	relayConn := stream.Relay
 	if deps.OnTURNServer != nil {
 		deps.OnTURNServer(stream.ServerUDPAddr.IP)
 	}
 	if params.ObfTiming > 0 {
-		relay = shape.WrapPacketConn(relay, params.ObfTiming)
+		relayConn = shape.WrapPacketConn(relayConn, params.ObfTiming)
+		deps.log().Debugf("[STREAM %d] obf-timing=%s", streamID, params.ObfTiming)
 	}
-	address := relay.LocalAddr().String()
-	started := time.Now()
-	deps.log().Infof("[STREAM %d] TURN allocated: relayed=%s server=%s; waiting for DTLS", streamID, address, stream.ServerUDPAddr)
-	defer func() {
-		closeErr := stream.Close()
-		deps.log().Infof("[STREAM %d] TURN closed: relayed=%s age=%s cause=%v delete_status=%s delete_error=%v", streamID, address, time.Since(started).Round(time.Millisecond), err, stream.DeletionStatus(), closeErr)
-	}()
-	codec, err := wire.NewClientCodec(params.Profile, params.ObfKey)
-	if err != nil {
-		return fmt.Errorf("obf init: %w", err)
-	}
-	turnCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+
+	deps.Auth.ResetErrors(streamID)
+
+	relayedAddr := relayConn.LocalAddr().String()
+	deps.log().Infof("[STREAM %d] TURN allocation up: relayed=%s server=%s",
+		streamID, relayedAddr, stream.ServerUDPAddr.IP)
+	defer releaseStream(deps, stream, relayedAddr, streamID)
+
+	turnctx, turncancel := context.WithCancel(ctx)
+	defer turncancel()
+	// Без дедлайна relayConn.ReadFrom не проснётся на отмене turnctx.
 	hookDone := make(chan struct{})
-	stop := context.AfterFunc(turnCtx, func() { defer close(hookDone); _ = relay.SetDeadline(time.Now()); _ = pipe.SetDeadline(time.Now()) })
-	defer func() {
-		if !stop() {
-			<-hookDone
+	stopHook := context.AfterFunc(turnctx, func() {
+		defer close(hookDone)
+		_ = relayConn.SetDeadline(time.Now())
+	})
+
+	var pipeAddr atomic.Value
+	var wg sync.WaitGroup
+	wg.Go(func() { recycleOnPermDead(turnctx, turncancel, deps, stream.PermDead, conn2, streamID) })
+	wg.Go(func() {
+		defer turncancel()
+		relayUplink(turnctx, deps, params, codec, conn2, relayConn, peer, &pipeAddr, streamID)
+	})
+	wg.Go(func() {
+		defer turncancel()
+		relayDownlink(deps, params, codec, conn2, relayConn, &pipeAddr, streamID)
+	})
+	wg.Wait()
+	if !stopHook() {
+		<-hookDone
+	}
+	return nil
+}
+
+func releaseStream(deps *Deps, stream *turndial.Stream, relayedAddr string, streamID int) {
+	cerr := stream.Close()
+	deps.log().Infof("[STREAM %d] TURN allocation released: relayed=%s deallocate=%v",
+		streamID, relayedAddr, cerr)
+	if cerr != nil {
+		deps.Auth.DropCredentials(streamID)
+	}
+}
+
+func recycleOnPermDead(ctx context.Context, cancel context.CancelFunc, deps *Deps, permDead <-chan struct{}, conn2 net.PacketConn, streamID int) {
+	select {
+	case <-ctx.Done():
+	case <-permDead:
+		deps.log().Warnf("[STREAM %d] TURN refresh failed - recycle allocation", streamID)
+		cancel()
+	}
+	if err := conn2.SetDeadline(time.Now()); err != nil {
+		deps.log().Errorf("[STREAM %d] Failed to set pipe deadline: %s", streamID, err)
+	}
+}
+
+func relayUplink(ctx context.Context, deps *Deps, params *Params, codec wire.Codec, conn2, relayConn net.PacketConn, peer net.Addr, pipeAddr *atomic.Value, streamID int) {
+	var buf, readSlot []byte
+	if codec != nil {
+		buf = make([]byte, codec.MaxWire(maxRecordLen))
+		readSlot = buf[codec.HeaderLen() : codec.HeaderLen()+maxRecordLen]
+	} else {
+		buf = make([]byte, maxRecordLen)
+		readSlot = buf
+	}
+	addrStored := false
+	for ctx.Err() == nil {
+		n, addr, err := conn2.ReadFrom(readSlot)
+		if err != nil || ctx.Err() != nil {
+			return
 		}
-		_ = relay.SetDeadline(time.Time{})
-		_ = pipe.SetDeadline(time.Time{})
-	}()
-	fail := func(stage string, e error) {
-		if e != nil {
-			cancel(fmt.Errorf("%s: %w", stage, e))
+		if !addrStored {
+			pipeAddr.Store(addr)
+			addrStored = true
+		}
+
+		out := readSlot[:n]
+		if codec != nil {
+			written, wErr := codec.WrapInPlace(buf, n)
+			if wErr != nil {
+				deps.log().Errorf("[STREAM %d] OBF wrap failed: %v", streamID, wErr)
+				return
+			}
+			out = buf[:written]
+		}
+
+		written, err := relayConn.WriteTo(out, peer)
+		if params.TrafficStats != nil {
+			params.TrafficStats.AddTx(written)
+		}
+		if err != nil {
+			return
 		}
 	}
-	var internalPeer atomic.Value
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		select {
-		case <-turnCtx.Done():
-		case <-stream.PermDead:
-			e := stream.Err()
-			if e == nil {
-				e = errors.New("TURN renewal failed")
-			}
-			fail("TURN lifecycle", e)
+}
+
+func relayDownlink(deps *Deps, params *Params, codec wire.Codec, conn2, relayConn net.PacketConn, pipeAddr *atomic.Value, streamID int) {
+	readBufLen := maxRecordLen
+	if codec != nil {
+		readBufLen = codec.MaxWire(maxRecordLen)
+	}
+	buf := make([]byte, readBufLen)
+	for {
+		n, _, err := relayConn.ReadFrom(buf)
+		if err != nil {
+			return
 		}
-	})
-	wg.Go(func() {
-		defer cancel(errors.New("TURN outbound worker stopped"))
-		size := limits.Datagram
+		addr, ok := pipeAddr.Load().(net.Addr)
+		if !ok {
+			continue
+		}
+		payload := buf[:n]
 		if codec != nil {
-			size = codec.MaxWire(limits.Datagram)
-		}
-		buf := make([]byte, size)
-		slot := buf
-		if codec != nil {
-			slot = buf[codec.HeaderLen() : codec.HeaderLen()+limits.Datagram]
-		}
-		for turnCtx.Err() == nil {
-			n, addr, e := pipe.ReadFrom(slot)
-			if e != nil {
-				fail("DTLS-to-TURN read", e)
-				return
-			}
-			if internalPeer.Load() == nil {
-				internalPeer.Store(addr)
-			}
-			packet := slot[:n]
-			if codec != nil {
-				n, e = codec.WrapInPlace(buf, n)
-				if e != nil {
-					fail("obf wrap", e)
-					return
-				}
-				packet = buf[:n]
-			}
-			n, e = relay.WriteTo(packet, peer)
-			if params.TrafficStats != nil {
-				params.TrafficStats.AddTx(n)
-			}
-			if e != nil {
-				fail("TURN write", e)
-				return
-			}
-		}
-	})
-	wg.Go(func() {
-		defer cancel(errors.New("TURN inbound worker stopped"))
-		size := limits.Datagram
-		if codec != nil {
-			size = codec.MaxWire(size)
-		}
-		buf := make([]byte, size)
-		for turnCtx.Err() == nil {
-			n, _, e := relay.ReadFrom(buf)
-			if e != nil {
-				fail("TURN read", e)
-				return
-			}
-			addr := internalPeer.Load()
-			if addr == nil {
+			p, uErr := codec.UnwrapInPlace(payload)
+			if uErr != nil {
+				deps.log().Errorf("[STREAM %d] OBF unwrap failed: %v (n=%d)", streamID, uErr, n)
 				continue
 			}
-			packet := buf[:n]
-			if codec != nil {
-				packet, e = codec.UnwrapInPlace(packet)
-				if e != nil {
-					deps.log().Debugf("[STREAM %d] Dropping invalid obf datagram: %v", streamID, e)
-					continue
-				}
-			}
-			if params.TrafficStats != nil {
-				params.TrafficStats.AddRx(len(packet))
-			}
-			destination, ok := addr.(net.Addr)
-			if !ok {
-				fail("TURN-to-DTLS address", errors.New("invalid pipe address"))
-				return
-			}
-			if _, e = pipe.WriteTo(packet, destination); e != nil {
-				fail("TURN-to-DTLS write", e)
-				return
-			}
+			payload = p
 		}
-	})
-	close(pair.ready)
-	wg.Wait()
-	return context.Cause(turnCtx)
+		if params.TrafficStats != nil {
+			params.TrafficStats.AddRx(len(payload))
+		}
+		if _, err := conn2.WriteTo(payload, addr); err != nil {
+			return
+		}
+	}
 }

@@ -1,17 +1,21 @@
 package mobile
 
 import (
+	"errors"
+	"fmt"
 	"sync/atomic"
 	"syscall"
 
-	"github.com/LiTarPc/fturn-core/internal/netctl"
+	"github.com/samosvalishe/free-turn-proxy/internal/netctl"
 )
 
 // Protector реализуется хостом для исключения сокетов клиента из VPN-туннеля (VpnService.protect).
-// Без этого TURN / мессенджер API / DNS трафик заворачивается обратно в туннель.
+// Без этого TURN / VK API / DNS трафик заворачивается обратно в туннель.
 type Protector interface {
 	Protect(fd int) bool
 }
+
+var ErrProtect = errors.New("mobile: socket protect failed") //nolint:gochecknoglobals // sentinel для errors.Is
 
 var protector atomic.Pointer[Protector]
 
@@ -24,7 +28,14 @@ func SetProtect(p Protector) {
 	}
 	protector.Store(&p)
 	netctl.SetControl(func(_, _ string, c syscall.RawConn) error {
-		return c.Control(func(fd uintptr) { p.Protect(int(fd)) })
+		ok := false
+		if err := c.Control(func(fd uintptr) { ok = p.Protect(int(fd)) }); err != nil {
+			return fmt.Errorf("socket control: %w", err)
+		}
+		if !ok {
+			return ErrProtect
+		}
+		return nil
 	})
 }
 

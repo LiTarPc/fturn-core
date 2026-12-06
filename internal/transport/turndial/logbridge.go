@@ -5,7 +5,7 @@ import (
 
 	"github.com/pion/logging"
 
-	"github.com/LiTarPc/fturn-core/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
 )
 
 type logxFactory struct {

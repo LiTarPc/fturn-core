@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/config"
-	"github.com/LiTarPc/fturn-core/internal/netconn"
-	"github.com/LiTarPc/fturn-core/internal/safego"
+	"github.com/samosvalishe/free-turn-proxy/internal/config"
+	"github.com/samosvalishe/free-turn-proxy/internal/netconn"
+	"github.com/samosvalishe/free-turn-proxy/internal/safego"
 )
 
-func newTestSession(t *testing.T, opts Options, captcha func() bool) *Session {
+func newTestSession(t *testing.T, opts Options, authPending func() bool) *Session {
 	t.Helper()
 	cfg := &config.Client{
 		TURN: config.TURNOpts{N: 2},
 		VK:   config.VKOpts{Links: []string{"a"}},
 	}
-	s, err := New(cfg, Deps{Options: opts, CaptchaActive: captcha})
+	s, err := New(cfg, Deps{Options: opts, AuthPending: authPending})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -78,7 +78,7 @@ func TestWatchFailsWhenNoStreamEverConnects(t *testing.T) {
 	defer cancel()
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, nil) }()
+	go func() { errCh <- s.watch(ctx, cancel) }()
 
 	select {
 	case err := <-errCh:
@@ -98,7 +98,7 @@ func TestWatchDisabledTimeoutKeepsWaiting(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, nil) }()
+	go func() { errCh <- s.watch(ctx, cancel) }()
 
 	time.Sleep(50 * time.Millisecond)
 	if s.Snapshot().Phase != PhaseConnecting {
@@ -120,7 +120,7 @@ func TestWatchReportsConnected(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, nil) }()
+	go func() { errCh <- s.watch(ctx, cancel) }()
 
 	time.Sleep(100 * time.Millisecond)
 	snap := s.Snapshot()
@@ -134,7 +134,7 @@ func TestWatchReportsConnected(t *testing.T) {
 	}
 }
 
-func TestWatchCaptchaSuspendsTimeout(t *testing.T) {
+func TestWatchAuthPendingSuspendsTimeout(t *testing.T) {
 	s := newTestSession(t, Options{
 		ConnectTimeout: 20 * time.Millisecond,
 		StatusInterval: 5 * time.Millisecond,
@@ -142,11 +142,11 @@ func TestWatchCaptchaSuspendsTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, nil) }()
+	go func() { errCh <- s.watch(ctx, cancel) }()
 
 	time.Sleep(100 * time.Millisecond)
-	if got := s.Snapshot().Phase; got != PhaseCaptcha {
-		t.Fatalf("Phase = %q, want %q", got, PhaseCaptcha)
+	if got := s.Snapshot().Phase; got != PhaseAuthRequired {
+		t.Fatalf("Phase = %q, want %q", got, PhaseAuthRequired)
 	}
 	cancel()
 
@@ -178,8 +178,11 @@ func TestObserverSeesOnlyChanges(t *testing.T) {
 	s.deps.Observer = obs
 
 	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, nil) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = s.watch(ctx, cancel)
+	}()
 
 	time.Sleep(60 * time.Millisecond)
 	if got := obs.snapshot(); len(got) != 0 {
@@ -189,7 +192,7 @@ func TestObserverSeesOnlyChanges(t *testing.T) {
 	s.connected.Store(1)
 	time.Sleep(40 * time.Millisecond)
 	cancel()
-	<-errCh
+	<-done
 
 	got := obs.snapshot()
 	if len(got) != 1 || got[0] != PhaseConnected {
@@ -358,27 +361,17 @@ func TestReconnectRoutesByMode(t *testing.T) {
 	}
 }
 
-func TestWatchAllowsProviderCooldownThenEnforcesConnectTimeout(t *testing.T) {
-	s := newTestSession(t, Options{ConnectTimeout: 20 * time.Millisecond, StatusInterval: 5 * time.Millisecond}, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	until := time.Now().Add(time.Second).Unix() + 1
-	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel, func() int64 { return until }) }()
-	select {
-	case err := <-errCh:
-		t.Fatalf("startup ended during provider pause: %v", err)
-	case <-time.After(100 * time.Millisecond):
+func TestNewDirectIgnoresLinks(t *testing.T) {
+	cfg := &config.Client{
+		TURN:     config.TURNOpts{N: 2},
+		Provider: config.ProviderOpts{Name: config.ProviderDirect},
+		VK:       config.VKOpts{Links: []string{"a", "b"}},
 	}
-	if ctx.Err() != nil || s.Snapshot().Phase != PhaseConnecting {
-		t.Fatal("provider cooldown did not preserve connecting session")
+	s, err := New(cfg, Deps{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
 	}
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, ErrConnectTimeout) || time.Now().Unix() < until {
-			t.Fatalf("err=%v until=%d", err, until)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("connection timeout did not resume after provider pause")
+	if got := s.Snapshot().Total; got != 2 {
+		t.Fatalf("Total = %d, want 2", got)
 	}
 }

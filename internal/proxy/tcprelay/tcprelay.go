@@ -9,21 +9,21 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/client/ish"
-	"github.com/LiTarPc/fturn-core/internal/clientsdb"
-	"github.com/LiTarPc/fturn-core/internal/logx"
-	"github.com/LiTarPc/fturn-core/internal/netconn"
-	"github.com/LiTarPc/fturn-core/internal/provider"
-	"github.com/LiTarPc/fturn-core/internal/proxy/allocpace"
-	"github.com/LiTarPc/fturn-core/internal/proxy/udprelay"
-	"github.com/LiTarPc/fturn-core/internal/randx"
-	"github.com/LiTarPc/fturn-core/internal/safego"
-	"github.com/LiTarPc/fturn-core/internal/stats"
-	"github.com/LiTarPc/fturn-core/internal/transport/dtlsdial"
-	"github.com/LiTarPc/fturn-core/internal/transport/kcpmux"
-	"github.com/LiTarPc/fturn-core/internal/transport/turndial"
-	"github.com/LiTarPc/fturn-core/internal/wire"
-	"github.com/LiTarPc/fturn-core/internal/wire/shape"
+	"github.com/samosvalishe/free-turn-proxy/internal/client/ish"
+	"github.com/samosvalishe/free-turn-proxy/internal/clientsdb"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/netconn"
+	"github.com/samosvalishe/free-turn-proxy/internal/netctl"
+	"github.com/samosvalishe/free-turn-proxy/internal/provider"
+	"github.com/samosvalishe/free-turn-proxy/internal/proxy/udprelay"
+	"github.com/samosvalishe/free-turn-proxy/internal/randx"
+	"github.com/samosvalishe/free-turn-proxy/internal/safego"
+	"github.com/samosvalishe/free-turn-proxy/internal/stats"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/dtlsdial"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/kcpmux"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/turndial"
+	"github.com/samosvalishe/free-turn-proxy/internal/wire"
+	"github.com/samosvalishe/free-turn-proxy/internal/wire/shape"
 	"github.com/xtaci/smux"
 )
 
@@ -39,24 +39,21 @@ const (
 // ErrFatal возвращается при фатальных ошибках провайдера, требующих остановки клиента.
 var ErrFatal = errors.New("tcprelay: fatal error")
 
-// GetCredsFunc переиспользуется из udprelay: контракт с провайдером один на оба режима.
-type GetCredsFunc = udprelay.GetCredsFunc
+// DialFunc переиспользуется из udprelay: подъём потока один на оба режима.
+type DialFunc = udprelay.DialFunc
 
 // AuthHandler переиспользуется из udprelay: жизненный цикл реквизитов один на оба режима.
 type AuthHandler = udprelay.AuthHandler
 
 type Params struct {
-	Host         string
-	Port         string
-	TransportUDP bool
+	Bond         bool
+	Dial         DialFunc
 	Profile      string
 	ObfKey       []byte
 	ObfTiming    time.Duration
-	GetCreds     GetCredsFunc
 	KCPProfile   kcpmux.Profile
 	ClientID     string
 	TrafficStats *stats.Stats
-	OnBackoff    func(time.Time)
 }
 
 type Deps struct {
@@ -79,18 +76,10 @@ func (d *Deps) log() logx.Logger {
 
 func (d *Deps) auth() AuthHandler {
 	if d.Auth == nil {
-		return nopAuth{}
+		return udprelay.NopAuth{}
 	}
 	return d.Auth
 }
-
-type nopAuth struct{}
-
-func (nopAuth) IsAuthError(error) bool   { return false }
-func (nopAuth) HandleAuthError(int) bool { return false }
-func (nopAuth) ResetErrors(int)          {}
-func (nopAuth) DropCredentials(int)      {}
-func (nopAuth) BackoffUntilUnix() int64  { return 0 }
 
 // Run поднимает пул сессий и блокирует вызывающую горутину до отмены ctx.
 func Run(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, listenAddr string, numSessions int) error {
@@ -99,20 +88,21 @@ func Run(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, lis
 	}
 	log := deps.log()
 	pool := newSessionPool(deps.ConnectedStreams)
-	pacer := allocpace.New(allocpace.DefaultInterval)
+	pool.bond = params.Bond
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// Порт поднимается до первой сессии: иначе Xray получал бы connection refused всё
-	// время перебора реквизитов и решения капчи и успевал пометить outbound мёртвым.
+	// время получения реквизитов и авторизации и успевал пометить outbound мёртвым.
 	listener, err := listen(runCtx, listenAddr, log)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = listener.Close() }()
 	stopCloser := context.AfterFunc(runCtx, func() { _ = listener.Close() })
 	defer stopCloser()
-	log.Infof("TCP mode: listening on %s (round-robin across %d sessions)", listenAddr, numSessions)
+	log.Infof("TCP mode: listening on %s (sessions=%d bond=%t)", listenAddr, numSessions, params.Bond)
 
 	fatalCh := make(chan error, 1)
 	fatal := func(err error) {
@@ -123,26 +113,21 @@ func Run(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, lis
 	}
 
 	var wgBG sync.WaitGroup
+	runBG := func(fn func()) {
+		wgBG.Go(func() {
+			if err := safego.Run(log, fn); err != nil {
+				fatal(err)
+			}
+		})
+	}
 	for i := range numSessions {
 		id := i + 1
-		wgBG.Go(func() {
-			if err := safego.Run(log, func() { maintainSession(runCtx, deps, params, peer, id, pool, pacer, fatal) }); err != nil {
-				fatal(err)
-			}
-		})
+		runBG(func() { maintainSession(runCtx, deps, params, peer, id, pool, fatal) })
 	}
 	if deps.Recycle != nil {
-		wgBG.Go(func() {
-			if err := safego.Run(log, func() { watchRecycle(runCtx, log, pool, deps.Recycle) }); err != nil {
-				fatal(err)
-			}
-		})
+		runBG(func() { watchRecycle(runCtx, log, pool, deps.Recycle) })
 	}
-	wgBG.Go(func() {
-		if err := safego.Run(log, func() { announceReady(runCtx, log, pool, numSessions) }); err != nil {
-			fatal(err)
-		}
-	})
+	runBG(func() { announceReady(runCtx, log, pool, numSessions) })
 
 	var fatalErr atomic.Pointer[error]
 	watcherDone := make(chan struct{})
@@ -176,7 +161,7 @@ func announceReady(ctx context.Context, log logx.Logger, pool *sessionPool, numS
 }
 
 func listen(ctx context.Context, addr string, log logx.Logger) (net.Listener, error) {
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	ln, err := netctl.NoMPTCP(nil).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tcprelay listen %s: %w", addr, err)
 	}
@@ -221,6 +206,12 @@ func acceptLoop(ctx context.Context, deps *Deps, listener net.Listener, pool *se
 			continue
 		}
 		backoff = 0
+		if pool.bond {
+			wg.Go(func() {
+				_ = safego.Run(log, func() { proxyBond(ctx, log, conn, pool) })
+			})
+			continue
+		}
 
 		ps := pool.Pick()
 		if ps == nil {
@@ -230,10 +221,11 @@ func acceptLoop(ctx context.Context, deps *Deps, listener net.Listener, pool *se
 		}
 
 		connID := pool.NextConnID()
-		log.Debugf("[session %d] TCP accept #%d from=%s pool=%d", ps.id, connID, conn.RemoteAddr(), pool.Count())
+		log.Debugf("[session %d] TCP accept #%d from=%s active=%d pool=%d",
+			ps.id, connID, conn.RemoteAddr(), ps.active.Add(1), pool.Count())
 
 		wg.Go(func() {
-			_ = safego.Run(log, func() { proxyConn(ctx, log, conn, pool, ps, connID) })
+			_ = safego.Run(log, func() { proxyConn(ctx, log, conn, ps, connID) })
 		})
 	}
 }
@@ -248,53 +240,13 @@ func nextBackoff(d time.Duration) time.Duration {
 	return d
 }
 
-func proxyConn(ctx context.Context, log logx.Logger, conn net.Conn, pool *sessionPool, initial *pooledSession, connID uint64) {
+func proxyConn(ctx context.Context, log logx.Logger, conn net.Conn, ps *pooledSession, connID uint64) {
 	defer func() { _ = conn.Close() }()
+	defer func() { log.Debugf("[session %d] TCP close #%d active=%d", ps.id, connID, ps.active.Add(-1)) }()
 
-	ps := initial
-	active := false
-	setActive := func(next *pooledSession) {
-		ps = next
-		if ps != nil {
-			ps.active.Add(1)
-			active = true
-		}
-	}
-	clearActive := func() {
-		if active && ps != nil {
-			log.Debugf("[session %d] TCP close #%d active=%d", ps.id, connID, ps.active.Add(-1))
-			active = false
-		}
-	}
-	setActive(ps)
-	defer clearActive()
-
-	var stream *smux.Stream
-	for attempt := 0; attempt < 2; attempt++ {
-		var err error
-		stream, err = ps.sess.OpenStream()
-		if err == nil {
-			break
-		}
-
-		failedID := ps.id
-		log.Errorf("[session %d] smux open stream for TCP #%d: %s", failedID, connID, err)
-		clearActive()
-		removed := pool.Invalidate(ps)
-		log.Warnf("[session %d] marking session dead after OpenStream failure (removed=%v, pool=%d)", failedID, removed, pool.Count())
-
-		if attempt != 0 || ctx.Err() != nil {
-			return
-		}
-		next := pool.Pick()
-		if next == nil {
-			log.Errorf("TCP #%d: no alternate session after failure of session %d", connID, failedID)
-			return
-		}
-		log.Warnf("TCP #%d: retrying OpenStream on session %d after session %d failed", connID, next.id, failedID)
-		setActive(next)
-	}
-	if stream == nil {
+	stream, err := ps.sess.OpenStream()
+	if err != nil {
+		log.Errorf("[session %d] smux open stream for TCP #%d: %s", ps.id, connID, err)
 		return
 	}
 	defer func() { _ = stream.Close() }()
@@ -319,18 +271,16 @@ func proxyConn(ctx context.Context, log logx.Logger, conn net.Conn, pool *sessio
 
 // session - живой стек одной сессии; permDead закрывается при смерти TURN channel-bind.
 type session struct {
-	smux      *smux.Session
-	permDead  <-chan struct{}
-	cleanup   func()
-	turnError func() error
-	started   time.Time
+	smux     *smux.Session
+	permDead <-chan struct{}
+	cleanup  func()
 }
 
-func maintainSession(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, id int, pool *sessionPool, pacer *allocpace.Pacer, fatal func(error)) {
+func maintainSession(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, id int, pool *sessionPool, fatal func(error)) {
 	log := deps.log()
 	auth := deps.auth()
 	for ctx.Err() == nil {
-		s, err := createSession(ctx, deps, params, peer, id, pacer)
+		s, err := createSession(ctx, deps, params, peer, id)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -344,9 +294,6 @@ func maintainSession(ctx context.Context, deps *Deps, params *Params, peer *net.
 				auth.HandleAuthError(id)
 			}
 			d := retryDelay(auth, err)
-			if turndial.RetryAfter(err) > 0 && params.OnBackoff != nil {
-				params.OnBackoff(time.Now().Add(d))
-			}
 			log.Errorf("[session %d] setup error: %s, retry in %s", id, err, d.Truncate(time.Millisecond))
 			if !sleep(ctx, d) {
 				return
@@ -373,8 +320,11 @@ func maintainSession(ctx context.Context, deps *Deps, params *Params, peer *net.
 }
 
 // retryDelay: пауза провайдера важнее собственной - ретрай в её середине только продлевает
-// локаут и жжёт персону. Джиттер разводит одновременный отказ всех сессий пула.
+// локаут. Джиттер разводит одновременный отказ всех сессий пула.
 func retryDelay(auth AuthHandler, err error) time.Duration {
+	if errors.Is(err, turndial.ErrAllocQuota) {
+		return turndial.QuotaBackoff()
+	}
 	if errors.Is(err, provider.ErrBackoffActive) {
 		if until := auth.BackoffUntilUnix(); until > 0 {
 			if d := time.Until(time.Unix(until, 0)); d > 0 {
@@ -385,41 +335,24 @@ func retryDelay(auth AuthHandler, err error) time.Duration {
 		return providerBackoffDelay
 	}
 
-	if d := turndial.RetryAfter(err); d > 0 {
-		return d
-	}
 	return setupRetryDelay + time.Duration(randx.Intn(int(setupRetryJitter/time.Millisecond)))*time.Millisecond
 }
 
 // awaitDead: false - вышли по отмене ctx, а не по смерти сессии.
 func awaitDead(ctx context.Context, log logx.Logger, s *session, id int) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	var cause error
 	select {
 	case <-ctx.Done():
 		return false
 	case <-s.permDead:
-		cause = errors.New("TURN receiver or renewal failed")
-		if s.turnError != nil && s.turnError() != nil {
-			cause = s.turnError()
-		}
-	case <-s.smux.ErrorChan():
-		cause = s.smux.Err()
+		log.Warnf("[session %d] TURN channel-bind умер - рецикл allocation", id)
+		return true
 	case <-s.smux.CloseChan():
-		cause = s.smux.Err()
+		return true
 	}
-	age := time.Duration(0)
-	if !s.started.IsZero() {
-		age = time.Since(s.started).Round(time.Millisecond)
-	}
-	log.Warnf("[session %d] Transport ended: age=%s cause=%v", id, age, cause)
-	return true
 }
 
 // createSession поднимает стек TURN -> obf -> DTLS -> KCP -> smux.
-func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, id int, pacer *allocpace.Pacer) (*session, error) {
+func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, id int) (*session, error) {
 	log := deps.log()
 	var closers []func()
 	cleanup := func() {
@@ -428,19 +361,20 @@ func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UD
 		}
 	}
 
-	if !pacer.Wait(ctx) {
-		return nil, ctx.Err()
-	}
-	stream, err := udprelay.DialTURN(ctx, params.Host, params.Port, params.TransportUDP, peer, id, params.GetCreds, log)
+	stream, err := params.Dial(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	relayedAddr := stream.Relay.LocalAddr().String()
 	closers = append(closers, func() {
-		closeErr := stream.Close()
-		log.Infof("[session %d] TURN closed: relayed=%s delete_status=%s delete_error=%v", id, relayedAddr, stream.DeletionStatus(), closeErr)
+		// Недошедший deallocate держит квоту VK до конца её lifetime, и следующий
+		// Allocate по тем же кредам ловит 486 - такие креды переиспользовать нельзя.
+		cerr := stream.Close()
+		log.Infof("[session %d] TURN allocation released: relayed=%s deallocate=%v", id, relayedAddr, cerr)
+		if cerr != nil {
+			deps.auth().DropCredentials(id)
+		}
 	})
-
 	if deps.OnTURNServer != nil {
 		deps.OnTURNServer(stream.ServerUDPAddr.IP)
 	}
@@ -456,7 +390,7 @@ func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UD
 		relayConn = shape.WrapPacketConn(relayConn, params.ObfTiming)
 		log.Debugf("[session %d] obf-timing=%s", id, params.ObfTiming)
 	}
-	dtlsConn, err := deps.DTLSDialer.Dial(ctx, &wire.RelayPacketConn{Relay: relayConn, Peer: peer, Codec: codec}, peer)
+	dtlsConn, err := deps.DTLSDialer.Dial(ctx, &wire.RelayPacketConn{Relay: relayConn, Peer: peer, Codec: codec, NoClose: true}, peer)
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("DTLS handshake: %w", err)
@@ -464,7 +398,11 @@ func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UD
 	closers = append(closers, func() { _ = dtlsConn.Close() })
 
 	// Wire-контракт: Client ID первой app-record, до KCP.
-	if err = clientsdb.WriteClientStream(dtlsConn, params.ClientID, clientsdb.ModeTCP, id); err != nil {
+	mode := clientsdb.ModeTCP
+	if params.Bond {
+		mode = clientsdb.ModeTCPBond
+	}
+	if err = clientsdb.WriteClientID(ctx, dtlsConn, params.ClientID, mode); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("send client ID: %w", err)
 	}
@@ -488,7 +426,7 @@ func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UD
 	closers = append(closers, func() { _ = smuxSess.Close() })
 	log.Debugf("[session %d] smux session established", id)
 
-	return &session{smux: smuxSess, permDead: stream.PermDead, cleanup: cleanup, turnError: stream.Err, started: time.Now()}, nil
+	return &session{smux: smuxSess, permDead: stream.PermDead, cleanup: cleanup}, nil
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

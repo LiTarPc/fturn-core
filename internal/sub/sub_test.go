@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/LiTarPc/fturn-core/internal/uri"
+	"github.com/samosvalishe/free-turn-proxy/internal/uri"
 )
 
 func TestParse(t *testing.T) {

@@ -1,4 +1,4 @@
-// Package clientid управляет персистентным ID клиента (allowlist сервера, seed отпечатка персоны).
+// Package clientid управляет персистентным ID клиента (allowlist сервера, seed браузерного профиля).
 package clientid
 
 import (
@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/LiTarPc/fturn-core/internal/statedir"
+	"github.com/samosvalishe/free-turn-proxy/internal/statedir"
 )
 
 const fileName = "client_config.json"

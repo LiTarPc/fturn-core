@@ -35,25 +35,6 @@ func TestPermWatchFiresAfterThreshold(t *testing.T) {
 	}
 }
 
-func TestPermWatchRecyclesAfterRepeatedSavedBinding400(t *testing.T) {
-	f, fired := newTestWatch(2)
-	log := f.NewLogger(turncScope)
-
-	msg := permSavedBind400Marker + " %s on channel %d; keeping binding ready"
-	log.Warnf(msg, "192.0.2.1:56660", 16384)
-	if fired.Load() != 0 {
-		t.Fatalf("fired too early after first 400: %d", fired.Load())
-	}
-	log.Warnf(msg, "192.0.2.1:56660", 16384)
-	if fired.Load() != 1 {
-		t.Fatalf("expected recycle after repeated 400, got %d", fired.Load())
-	}
-	log.Warnf(msg, "192.0.2.1:56660", 16384)
-	if fired.Load() != 1 {
-		t.Fatalf("recycled more than once: %d", fired.Load())
-	}
-}
-
 func TestPermWatchResetOnSuccess(t *testing.T) {
 	f, fired := newTestWatch(2)
 	log := f.NewLogger(turncScope)
@@ -83,30 +64,36 @@ func TestPermWatchIgnoresUnrelatedMessages(t *testing.T) {
 	log := f.NewLogger(turncScope)
 	log.Debug("Started refresh permission timer")
 	log.Debug("No permission to refresh")
-	log.Warnf("Unrelated allocation warning: %s", "x")
+	log.Debug("Refresh permissions successful")
 	if fired.Load() != 0 {
 		t.Fatalf("fired on unrelated message: %d", fired.Load())
 	}
 }
 
-func TestAllocationRefreshFailuresAreIndependent(t *testing.T) {
+// Провал Refresh мимо порога ChannelBind: аллокация уже мертва.
+func TestPermWatchFiresOnAllocRefreshFail(t *testing.T) {
 	f, fired := newTestWatch(2)
 	log := f.NewLogger(turncScope)
-	log.Warnf("%s: %s", "Failed to refresh allocation", "437")
-	log.Debug(permOKMarker) // ChannelBind success cannot restore the allocation.
-	log.Warnf("Failed to refresh allocation: %s", "437")
+
+	log.Warnf(allocFailMarker+": %s", "all retransmissions failed")
 	if fired.Load() != 1 {
-		t.Fatalf("allocation failures did not recycle: %d", fired.Load())
+		t.Fatalf("expected immediate fire, got %d", fired.Load())
+	}
+	log.Warnf(allocFailMarker + ": again")
+	if fired.Load() != 1 {
+		t.Fatalf("fired more than once: %d", fired.Load())
 	}
 }
 
-func TestAllocationRefreshSuccessResetsFailures(t *testing.T) {
+// Успешный ChannelBind не отменяет мёртвую аллокацию.
+func TestPermWatchAllocFailNotResetByBindOK(t *testing.T) {
 	f, fired := newTestWatch(2)
 	log := f.NewLogger(turncScope)
-	log.Warn("Failed to refresh allocation: timeout")
-	log.Debugf("Updated lifetime: %d seconds", 600)
-	log.Warn("Failed to refresh allocation: timeout")
-	if fired.Load() != 0 {
-		t.Fatalf("successful refresh did not reset failures: %d", fired.Load())
+
+	log.Warnf(allocFailMarker + ": x")
+	log.Debug(permOKMarker)
+	log.Warnf(allocFailMarker + ": x")
+	if fired.Load() != 1 {
+		t.Fatalf("expected exactly 1 fire, got %d", fired.Load())
 	}
 }

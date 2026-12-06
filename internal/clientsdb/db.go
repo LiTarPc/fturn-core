@@ -1,13 +1,16 @@
 package clientsdb
 
 import (
-	"encoding/binary"
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"math"
+	"maps"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -42,12 +45,17 @@ func New(path string) (*DB, error) {
 	return db, nil
 }
 
-func (db *DB) StartHotReload(interval time.Duration) {
+func (db *DB) StartHotReload(ctx context.Context, interval time.Duration) {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
-			db.loadIfModified()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				db.loadIfModified()
+			}
 		}
 	}()
 }
@@ -63,16 +71,18 @@ func (db *DB) Add(clientID, comment string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	db.data.Clients[clientID] = ClientInfo{Comment: comment}
-	return db.save()
+	next := Data{Clients: maps.Clone(db.data.Clients)}
+	next.Clients[clientID] = ClientInfo{Comment: comment}
+	return db.save(next)
 }
 
 func (db *DB) Remove(clientID string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	delete(db.data.Clients, clientID)
-	return db.save()
+	next := Data{Clients: maps.Clone(db.data.Clients)}
+	delete(next.Clients, clientID)
+	return db.save(next)
 }
 
 func (db *DB) List() map[string]ClientInfo {
@@ -128,18 +138,25 @@ func (db *DB) loadIfModified() {
 	}
 }
 
-func (db *DB) save() error {
-	b, err := json.MarshalIndent(db.data, "", "  ")
+func (db *DB) save(next Data) error {
+	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
 
 	tmpFile := db.path + ".tmp"
-	err = os.WriteFile(tmpFile, b, 0o600) // 0o600: файл содержит Client ID токены авторизации
+	err = writeSync(tmpFile, b)
 	if err == nil {
-		err = os.Rename(tmpFile, db.path)
+		if err = os.Rename(tmpFile, db.path); err != nil {
+			_ = os.Remove(tmpFile)
+		}
 	}
 	if err == nil {
+		syncDir(filepath.Dir(db.path))
+	}
+	if err == nil {
+		// Авторизация меняется только после успешной замены файла.
+		db.data = next
 		stat, _ := os.Stat(db.path)
 		if stat != nil {
 			db.lastModified = stat.ModTime()
@@ -148,89 +165,159 @@ func (db *DB) save() error {
 	return err
 }
 
-// Тег режима едет хвостом той же записи: клиент до этого поля его не писал, а читатель
-// брал ровно 1+len байт - лишний байт старый сервер молча пропускает.
-const (
-	ModeUnset byte = 0
-	ModeUDP   byte = 1
-	ModeTCP   byte = 2
-)
-
-// WriteClientID отправляет Client ID (1 байт длины + строка + 1 байт режима).
-func WriteClientID(conn net.Conn, clientID string, mode byte) error {
-	return WriteClientHello(conn, clientID, mode, 0)
-}
-
-// WriteClientStream sends the stable, positive stream number used by a relay.
-func WriteClientStream(conn net.Conn, clientID string, mode byte, streamID int) error {
-	if streamID <= 0 || int64(streamID) > math.MaxUint32 {
-		return fmt.Errorf("invalid stream ID: %d", streamID)
+func writeSync(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // 0o600: файл содержит Client ID токены авторизации
+	if err != nil {
+		return err
 	}
-	return WriteClientHello(conn, clientID, mode, uint32(streamID))
-}
-
-// WriteClientHello sends an optional stable stream ID after the legacy ID/mode.
-// Stream zero retains the legacy record. Upgrade the server first to support
-// replacement and extended hellos with IDs longer than 251 bytes.
-func WriteClientHello(conn net.Conn, clientID string, mode byte, streamID uint32) error {
-	b := []byte(clientID)
-	if len(b) > 255 {
-		b = b[:255]
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
 	}
-	size := 1 + len(b) + 1
-	if streamID != 0 {
-		size += 4
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	buf := make([]byte, size)
-	buf[0] = byte(len(b)) //nolint:gosec // len(b) усечён до ≤255 выше
-	copy(buf[1:], b)
-	buf[1+len(b)] = mode
-	if streamID != 0 {
-		binary.BigEndian.PutUint32(buf[2+len(b):], streamID)
-	}
-	n, err := conn.Write(buf)
-	if err == nil && n != len(buf) {
-		err = io.ErrShortWrite
+	if err != nil {
+		_ = os.Remove(path)
 	}
 	return err
 }
 
-// ReadClientID читает Client ID из первой DTLS-записи. Режим ModeUnset - клиент старше
-// тега, режим у него всегда udp.
-func ReadClientID(conn net.Conn) (string, byte, error) {
-	id, mode, _, err := ReadClientHello(conn)
-	return id, mode, err
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
-// ReadClientHello reads one DTLS application record, accepting legacy hellos.
-// A legacy client has stream ID zero and cannot safely replace a specific stream.
-func ReadClientHello(conn net.Conn) (string, byte, uint32, error) {
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+const (
+	ModeUnset   byte = 0
+	ModeUDP     byte = 1
+	ModeTCP     byte = 2
+	ModeTCPBond byte = 3
+
+	// idVersionAck - клиент ждёт подтверждения ID.
+	idVersionAck byte = 2
+	idAck        byte = 0x06
+
+	idReadTimeout = 5 * time.Second
+)
+
+// ErrNoIDAck - сервер не подтвердил Client ID: он старше протокола подтверждения или
+// канал теряет всё подряд.
+var ErrNoIDAck = errors.New("clientsdb: server did not acknowledge client ID (server outdated?)")
+
+// idRetransmit - таймеры повтора ID (RFC 6347 §4.2.4: старт 1 с, удвоение).
+var idRetransmit = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+func idRecord(clientID string, mode byte) []byte {
+	b := []byte(clientID)
+	if len(b) > 255 {
+		b = b[:255]
+	}
+	buf := make([]byte, 0, len(b)+3)
+	buf = append(buf, byte(len(b))) //nolint:gosec // len(b) усечён до ≤255 выше
+	buf = append(buf, b...)
+	return append(buf, mode, idVersionAck)
+}
+
+func WriteClientID(ctx context.Context, conn net.Conn, clientID string, mode byte) error {
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Unix(1, 0)) })
+	defer stopCancel()
+
+	rec := idRecord(clientID, mode)
+	var buf [2048]byte
+	for _, wait := range idRetransmit {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := conn.Write(rec); err != nil {
+			return fmt.Errorf("send client ID: %w", err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
+			return fmt.Errorf("client ID deadline: %w", err)
+		}
+		for {
+			n, err := conn.Read(buf[:])
+			if err == nil && n == 1 && buf[0] == idAck {
+				return nil
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var ne net.Error
+				if !errors.As(err, &ne) || !ne.Timeout() {
+					return fmt.Errorf("await client ID ack: %w", err)
+				}
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return ErrNoIDAck
+}
+
+func readClientID(conn net.Conn) (string, byte, byte, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(idReadTimeout))
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
-	buf := make([]byte, 262)
+	buf := make([]byte, 258)
 	n, err := conn.Read(buf)
 	if err != nil {
 		return "", ModeUnset, 0, err
 	}
 	if n == 0 {
-		return "", ModeUnset, 0, nil
+		return "", ModeUnset, 0, io.ErrUnexpectedEOF
 	}
 	l := int(buf[0])
 	if n < 1+l {
 		return "", ModeUnset, 0, io.ErrUnexpectedEOF
 	}
-	mode := ModeUnset
+	var mode, ver byte
 	if n > 1+l {
 		mode = buf[1+l]
 	}
-	var streamID uint32
-	switch n - (1 + l) {
-	case 0, 1:
-	case 5:
-		streamID = binary.BigEndian.Uint32(buf[2+l : n])
-	default:
-		return "", ModeUnset, 0, fmt.Errorf("invalid client hello extension length: %d", n-(1+l))
+	if n > 2+l {
+		ver = buf[2+l]
 	}
-	return string(buf[1 : 1+l]), mode, streamID, nil
+	return string(buf[1 : 1+l]), mode, ver, nil
+}
+
+func AcceptClientID(conn net.Conn, authorize func(id string, mode byte) error) (string, net.Conn, error) {
+	id, mode, ver, err := readClientID(conn)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := authorize(id, mode); err != nil {
+		return id, nil, err
+	}
+	if ver < idVersionAck {
+		return id, conn, nil
+	}
+	if _, err := conn.Write([]byte{idAck}); err != nil {
+		return id, nil, fmt.Errorf("ack client ID: %w", err)
+	}
+	return id, &ackedConn{Conn: conn, rec: idRecord(id, mode)}, nil
+}
+
+type ackedConn struct {
+	net.Conn
+	rec []byte
+}
+
+func (c *ackedConn) Read(b []byte) (int, error) {
+	for {
+		n, err := c.Conn.Read(b)
+		if err != nil || !bytes.Equal(b[:n], c.rec) {
+			return n, err
+		}
+		if _, err := c.Write([]byte{idAck}); err != nil {
+			return 0, err
+		}
+	}
 }

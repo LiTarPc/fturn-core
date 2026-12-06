@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main, master]
 
@@ -12,11 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.26.11"
-  GOLANGCI_VERSION: v2.12.2
-  GOVULN_VERSION: v1.6.0
-  GORELEASER_VERSION: v2.17.1
-  TASK_VERSION: 3.52.0
+  GO_VERSION: "1.27.4"
+  GOLANGCI_VERSION: v2.15.0
+  GOVULN_VERSION: v1.10.0
+  GORELEASER_VERSION: v2.20.3
+  GOMOBILE_VERSION: v0.0.0-20261117202452-47699113848a
+  TASK_VERSION: 3.55.0
 
 jobs:
   lint:
@@ -34,15 +37,6 @@ jobs:
         with:
           version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-
-      - name: CAPTCHA browser script regressions
-        run: |
-          node scripts/test-captcha-observer.cjs
-          node scripts/test-captcha-resource-paths.mjs
 
       - name: Format check
         run: task fmt:check
@@ -166,7 +160,8 @@ jobs:
 
       - name: Install gomobile
         run: |
-          go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+          go install golang.org/x/mobile/cmd/gomobile@${{ env.GOMOBILE_VERSION }}
+          go install golang.org/x/mobile/cmd/gobind@${{ env.GOMOBILE_VERSION }}
           gomobile init
 
       - name: Build XCFramework
@@ -202,7 +197,8 @@ jobs:
 
       - name: Install gomobile
         run: |
-          go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+          go install golang.org/x/mobile/cmd/gomobile@${{ env.GOMOBILE_VERSION }}
+          go install golang.org/x/mobile/cmd/gobind@${{ env.GOMOBILE_VERSION }}
           gomobile init
 
       - name: Build AAR

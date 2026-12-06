@@ -1,7 +1,6 @@
 package turndial
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 
@@ -9,10 +8,11 @@ import (
 )
 
 const (
-	permFailMarker         = "Failed to bind channel"
-	permSavedBind400Marker = "ChannelBind returned 400 for saved binding"
-	permOKMarker           = "Channel binding successful"
-	turncScope             = "turnc"
+	permFailMarker = "Failed to bind channel"
+	permOKMarker   = "Channel binding successful"
+	// Refresh сообщает об отказе раньше очередного ChannelBind.
+	allocFailMarker = "Failed to refresh allocation"
+	turncScope      = "turnc"
 	// permFailThreshold - число последовательных провалов ChannelBind refresh до срабатывания onDead.
 	permFailThreshold = 2
 )
@@ -34,23 +34,26 @@ func (f *permWatchFactory) NewLogger(scope string) logging.LeveledLogger {
 
 type permWatchLogger struct {
 	logging.LeveledLogger
-	f          *permWatchFactory
-	mu         sync.Mutex
-	fails      int
-	allocFails int
-	fired      bool
+	f     *permWatchFactory
+	mu    sync.Mutex
+	fails int
+	fired bool
 }
 
 func (l *permWatchLogger) note(msg string) {
 	switch {
-	case strings.Contains(msg, permFailMarker), strings.Contains(msg, permSavedBind400Marker), strings.Contains(msg, "Failed to refresh allocation:"):
+	case strings.Contains(msg, allocFailMarker):
 		l.mu.Lock()
-		if strings.Contains(msg, "Failed to refresh allocation:") {
-			l.allocFails++
-		} else {
-			l.fails++
+		fire := !l.fired
+		l.fired = true
+		l.mu.Unlock()
+		if fire && l.f.onDead != nil {
+			l.f.onDead()
 		}
-		fire := !l.fired && (l.fails >= l.f.threshold || l.allocFails >= l.f.threshold)
+	case strings.Contains(msg, permFailMarker):
+		l.mu.Lock()
+		l.fails++
+		fire := !l.fired && l.fails >= l.f.threshold
 		if fire {
 			l.fired = true
 		}
@@ -58,10 +61,6 @@ func (l *permWatchLogger) note(msg string) {
 		if fire && l.f.onDead != nil {
 			l.f.onDead()
 		}
-	case strings.Contains(msg, "Updated lifetime:"):
-		l.mu.Lock()
-		l.allocFails = 0
-		l.mu.Unlock()
 	case strings.Contains(msg, permOKMarker):
 		l.mu.Lock()
 		l.fails = 0
@@ -75,7 +74,7 @@ func (l *permWatchLogger) Warn(msg string) {
 }
 
 func (l *permWatchLogger) Warnf(format string, args ...any) {
-	l.note(fmt.Sprintf(format, args...))
+	l.note(format)
 	l.LeveledLogger.Warnf(format, args...)
 }
 
@@ -85,6 +84,6 @@ func (l *permWatchLogger) Debug(msg string) {
 }
 
 func (l *permWatchLogger) Debugf(format string, args ...any) {
-	l.note(fmt.Sprintf(format, args...))
+	l.note(format)
 	l.LeveledLogger.Debugf(format, args...)
 }

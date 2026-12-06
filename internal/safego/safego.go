@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 
-	"github.com/LiTarPc/fturn-core/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
 )
 
 var ErrPanic = errors.New("safego: panic")

@@ -5,27 +5,39 @@ package tcpserver
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/LiTarPc/fturn-core/internal/logx"
-	"github.com/LiTarPc/fturn-core/internal/transport/kcpmux"
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/netconn"
+	"github.com/samosvalishe/free-turn-proxy/internal/proxy/bond"
+	"github.com/samosvalishe/free-turn-proxy/internal/safego"
+	"github.com/samosvalishe/free-turn-proxy/internal/transport/kcpmux"
 	"github.com/xtaci/smux"
 )
 
 const backendDialTimeout = 10 * time.Second
 
 // Handle блокирует вызывающую горутину до закрытия сессии клиентом или ctx.
-// smuxProfiles опционален для source-совместимости внутренних callers: без него medium.
-func Handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectAddr string, profile kcpmux.Profile, smuxProfiles ...kcpmux.SmuxProfile) {
-	smuxProfile := kcpmux.DefaultSmuxProfile()
-	if len(smuxProfiles) > 0 {
-		smuxProfile = smuxProfiles[0]
-	}
+func Handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectAddr string, profile kcpmux.Profile) {
+	handle(ctx, logger, dtlsConn, profile, func(ctx context.Context, stream *smux.Stream) {
+		handleStream(ctx, logger, stream, connectAddr)
+	})
+}
 
-	kcpSess, err := kcpmux.Accept(dtlsConn, profile)
+func HandleBond(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectAddr string, profile kcpmux.Profile, server *bond.Server, clientID string) {
+	handle(ctx, logger, dtlsConn, profile, func(ctx context.Context, stream *smux.Stream) {
+		if err := server.Handle(ctx, stream, clientID, connectAddr); err != nil && ctx.Err() == nil {
+			logger.Debugf("tcpserver bond: %v", err)
+		}
+	})
+}
+
+func handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, profile kcpmux.Profile, streamHandler func(context.Context, *smux.Stream)) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	kcpSess, err := kcpmux.Accept(ctx, dtlsConn, profile)
 	if err != nil {
 		logger.Errorf("tcpserver: %s", err)
 		return
@@ -36,8 +48,7 @@ func Handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectA
 		}
 	}()
 
-	smuxCfg := kcpmux.ServerSmuxConfig(smuxProfile)
-	smuxSess, err := smux.Server(kcpSess, smuxCfg)
+	smuxSess, err := smux.Server(kcpSess, kcpmux.SmuxConfig())
 	if err != nil {
 		logger.Errorf("tcpserver: smux server: %s", err)
 		return
@@ -47,7 +58,7 @@ func Handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectA
 			logger.Warnf("tcpserver: close smux session: %v", closeErr)
 		}
 	}()
-	logger.Debugf("tcpserver: smux session established profile=%s frame=%d", smuxProfile, smuxCfg.MaxFrameSize)
+	logger.Debugf("tcpserver: smux session established")
 
 	// ctx живёт всё время процесса - без stop() хук копился бы на каждую сессию.
 	stopOnCancel := context.AfterFunc(ctx, func() { _ = smuxSess.Close() })
@@ -62,21 +73,17 @@ func Handle(ctx context.Context, logger logx.Logger, dtlsConn net.Conn, connectA
 			}
 			break
 		}
-		wg.Go(func() { handleStream(ctx, logger, stream, connectAddr) })
+		wg.Go(func() {
+			_ = safego.Run(logger, func() { streamHandler(ctx, stream) })
+		})
 	}
+	cancel()
 	wg.Wait()
 }
 
 func handleStream(ctx context.Context, logger logx.Logger, s *smux.Stream, connectAddr string) {
 	defer func() {
-		// После двух FIN smux сам убирает поток. Повторный Close может обогнать
-		// ещё не доставленные кадры ответа на другой стороне.
-		select {
-		case <-s.GetDieCh():
-			return
-		default:
-		}
-		if err := s.Close(); err != nil && err != smux.ErrGoAway {
+		if err := s.Close(); err != nil && !errors.Is(err, smux.ErrGoAway) {
 			logger.Warnf("tcpserver: close smux stream: %v", err)
 		}
 	}()
@@ -92,77 +99,5 @@ func handleStream(ctx context.Context, logger logx.Logger, s *smux.Stream, conne
 		}
 	}()
 
-	// Go включает TCP_NODELAY для TCP-сокетов по умолчанию; фиксируем это явно как
-	// требование low-latency server->backend пути, чтобы оно не зависело от dialer/обёрток.
-	if tcp, ok := backend.(*net.TCPConn); ok {
-		if nerr := tcp.SetNoDelay(true); nerr != nil {
-			logger.Debugf("tcpserver: backend TCP_NODELAY: %v", nerr)
-		}
-	}
-
-	relayHalfClose(ctx, s, backend, logger.Debugf)
-}
-
-// relayHalfClose копирует TCP-поток в обе стороны, сохраняя семантику half-close.
-// EOF в одном направлении означает FIN только для записи противоположной стороны;
-// второе направление продолжает работать и может доставить поздний ответ backend.
-// При реальной ошибке или отмене ctx оба copy принудительно будятся дедлайном.
-func relayHalfClose(ctx context.Context, left, right net.Conn, errf func(format string, v ...any)) {
-	setDeadline := func(t time.Time, what string) {
-		if err := left.SetDeadline(t); err != nil && errf != nil {
-			errf("tcpserver: left %s: %v", what, err)
-		}
-		if err := right.SetDeadline(t); err != nil && errf != nil {
-			errf("tcpserver: right %s: %v", what, err)
-		}
-	}
-
-	var abortOnce sync.Once
-	abort := func() {
-		abortOnce.Do(func() { setDeadline(time.Now(), "abort deadline") })
-	}
-
-	hookDone := make(chan struct{})
-	stopOnCancel := context.AfterFunc(ctx, func() {
-		defer close(hookDone)
-		abort()
-	})
-
-	copySide := func(dst, src net.Conn, direction string) {
-		_, err := io.Copy(dst, src)
-		// smux.Stream.WriteTo может вернуть io.EOF вместо nil при штатном FIN.
-		if err != nil && !errors.Is(err, io.EOF) {
-			if ctx.Err() == nil && errf != nil {
-				errf("tcpserver: %s copy: %v", direction, err)
-			}
-			abort()
-			return
-		}
-
-		closer, ok := dst.(interface{ CloseWrite() error })
-		if !ok {
-			if errf != nil {
-				errf("tcpserver: %s destination %T has no CloseWrite", direction, dst)
-			}
-			abort()
-			return
-		}
-		if err := closer.CloseWrite(); err != nil {
-			if ctx.Err() == nil && errf != nil {
-				errf("tcpserver: %s CloseWrite: %v", direction, err)
-			}
-			abort()
-			return
-		}
-	}
-
-	var wg sync.WaitGroup
-	wg.Go(func() { copySide(left, right, "stream<-backend") })
-	wg.Go(func() { copySide(right, left, "backend<-stream") })
-	wg.Wait()
-
-	if !stopOnCancel() {
-		<-hookDone
-	}
-	setDeadline(time.Time{}, "clear deadline")
+	netconn.BiCopy(ctx, s, backend, logger.Debugf)
 }
