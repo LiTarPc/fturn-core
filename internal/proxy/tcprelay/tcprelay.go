@@ -378,6 +378,9 @@ func createSession(ctx context.Context, deps *Deps, params *Params, peer *net.UD
 	if deps.OnTURNServer != nil {
 		deps.OnTURNServer(stream.ServerUDPAddr.IP)
 	}
+	// FTurnPc parses this line to install a host route to the TURN server on
+	// Windows, where it owns routes instead of passing -routes.
+	log.Infof("[session %d] TURN server IP: %s", id, stream.ServerUDPAddr.IP)
 	log.Debugf("[session %d] relayed-address=%s", id, relayedAddr)
 
 	codec, err := wire.NewClientCodec(params.Profile, params.ObfKey)

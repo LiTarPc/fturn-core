@@ -26,6 +26,17 @@ import (
 var version = "dev"
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-version" || arg == "--version" {
+			v := version
+			if v != "dev" && !strings.HasPrefix(v, "v") {
+				v = "v" + v
+			}
+			fmt.Println(v)
+			return
+		}
+	}
+
 	args := resolveSubArgs(os.Args[1:])
 
 	cfg, err := config.ParseClient(args, os.Stderr)
