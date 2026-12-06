@@ -8,6 +8,12 @@
 
 ## О проекте
 
+> **Форк для FTurnPc.** Исходники синхронизированы с актуальным
+> [hackdiaz-dev/free-turn-proxy](https://github.com/hackdiaz-dev/free-turn-proxy)
+> (VK web-session, без captcha). Используется десктоп-клиентом
+> [FTurnPc](https://github.com/LiTarPc/FTurnPc) как `freeturnclient`.
+> Сборка: `go build ./cmd/client`.
+
 **Free Turn Proxy** - универсальный прокси-туннель для инкапсуляции UDP/TCP трафика поверх протокола TURN. Клиент извлекает временные TURN-учётки из ссылок на WebRTC-звонки и прозрачно маршрутизирует ваш VPN-трафик (WireGuard, AmneziaWG, Xray/VLESS) до сервера на VPS, используя DTLS и механизмы маскировки пакетов.
 
 ## Android-приложение - рекомендуемый способ использования

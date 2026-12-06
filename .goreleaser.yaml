@@ -1,7 +1,7 @@
 # GoReleaser config: https://goreleaser.com
 version: 2
 
-project_name: free-turn-proxy
+project_name: ftcore
 
 before:
   hooks:
@@ -19,20 +19,7 @@ builds:
     env:
       - CGO_ENABLED=0
     targets:
-      - linux_amd64
-      - linux_arm64
-      - linux_386
-      - linux_arm_7
-      - linux_mipsle_softfloat
-      - linux_mips_softfloat
-      - linux_mips64le_softfloat
-      - linux_riscv64
-      - darwin_amd64
-      - darwin_arm64
       - windows_amd64
-      - windows_arm64
-      - windows_386
-      - freebsd_amd64
 
   - id: server
     main: ./cmd/server
@@ -45,19 +32,6 @@ builds:
       - CGO_ENABLED=0
     targets:
       - linux_amd64
-      - linux_arm64
-      - linux_386
-      - linux_arm_7
-      - linux_mipsle_softfloat
-      - linux_mips_softfloat
-      - linux_mips64le_softfloat
-      - linux_riscv64
-      - darwin_amd64
-      - darwin_arm64
-      - windows_amd64
-      - windows_arm64
-      - windows_386
-      - freebsd_amd64
 
   # Android client only. Pure Go (CGO=0), для standalone-запуска в Termux.
   - id: client-android
@@ -95,13 +69,11 @@ archives:
 
 checksum:
   name_template: checksums.txt
-  # Mobile artifacts and install.sh ship via release.extra_files and are not build outputs;
+  # Mobile artifacts ship via release.extra_files and are not build outputs;
   # list them here so hosts (Android Gradle fetch) can verify what they download.
   extra_files:
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/freeturn.aar{{ end }}'
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/freeturn-sources.jar{{ end }}'
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/Mobile.xcframework.zip{{ end }}'
-    - glob: scripts/install.sh
+    - glob: mobile-dist/freeturn.aar
+    - glob: mobile-dist/freeturn-sources.jar
 
 sboms:
   - artifacts: archive
@@ -141,16 +113,16 @@ changelog:
       - 'Merge branch'
 
 release:
+  # Release candidates stay prereleases; final tags publish stable releases.
   prerelease: auto
   mode: replace
   draft: false
-  name_template: "{{ .ProjectName }} {{ .Version }}"
+  use_existing_draft: true
+  replace_existing_artifacts: true
+  name_template: "Ftcore {{ .Version }}"
   extra_files:
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/freeturn.aar{{ end }}'
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/freeturn-sources.jar{{ end }}'
-    - glob: '{{ if not .IsSnapshot }}mobile-dist/Mobile.xcframework.zip{{ end }}'
-    # Android-приложение стримит этот скрипт по SSH: версия RPC = версия релиза.
-    - glob: scripts/install.sh
+    - glob: mobile-dist/freeturn.aar
+    - glob: mobile-dist/freeturn-sources.jar
 
 dockers_v2:
   - id: server
@@ -158,13 +130,13 @@ dockers_v2:
       - server
     dockerfile: Dockerfile.goreleaser
     images:
-      - "ghcr.io/{{ .Env.GITHUB_REPOSITORY }}"
+      - "ghcr.io/{{ .Env.GITHUB_REPOSITORY | tolower }}"
+    # Publish latest only for stable tags.
     tags:
       - "{{ .Version }}"
       - '{{ if not .Prerelease }}latest{{ end }}'
     platforms:
       - linux/amd64
-      - linux/arm64
     labels:
       org.opencontainers.image.source: "https://github.com/{{ .Env.GITHUB_REPOSITORY }}"
       org.opencontainers.image.version: "{{ .Version }}"

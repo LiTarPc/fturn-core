@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
-    branches: [master]
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -66,6 +68,33 @@ jobs:
       - name: Run tests
         run: task test
 
+  client-integration:
+    name: Client TURN TCP/UDP integration (race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - uses: actions/setup-go@v6.4.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - run: go test -race -tags=integration -count=1 -timeout=3m ./internal/proxy/tcprelay
+
+  test-windows:
+    name: Windows client regressions
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - uses: actions/setup-go@v6.4.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - run: go test -count=1 -timeout=3m ./...
+      - run: go test -tags=integration -count=1 -timeout=3m ./internal/proxy/tcprelay
+
   vuln:
     name: govulncheck
     runs-on: ubuntu-latest
@@ -82,22 +111,10 @@ jobs:
 
       - run: govulncheck ./...
 
-  install-sh:
-    name: install.sh (bats)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6.0.2
-
-      - name: Install bats
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bats
-
-      - name: Run tests
-        run: bats scripts/tests
-
   build-snapshot:
     name: Snapshot build (all targets)
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    needs: [lint, test, client-integration, test-windows]
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -127,7 +144,7 @@ jobs:
   build-ios:
     name: Build iOS XCFramework
     runs-on: macos-latest
-    needs: [lint, test]
+    needs: [lint, test, client-integration, test-windows]
     steps:
       - uses: actions/checkout@v6.0.2
 
@@ -144,6 +161,7 @@ jobs:
       - name: Install gomobile
         run: |
           go install golang.org/x/mobile/cmd/gomobile@${{ env.GOMOBILE_VERSION }}
+          go install golang.org/x/mobile/cmd/gobind@${{ env.GOMOBILE_VERSION }}
           gomobile init
 
       - name: Build XCFramework
@@ -158,7 +176,7 @@ jobs:
   build-android:
     name: Build Android AAR
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    needs: [lint, test, client-integration, test-windows]
     steps:
       - uses: actions/checkout@v6.0.2
 
@@ -180,6 +198,7 @@ jobs:
       - name: Install gomobile
         run: |
           go install golang.org/x/mobile/cmd/gomobile@${{ env.GOMOBILE_VERSION }}
+          go install golang.org/x/mobile/cmd/gobind@${{ env.GOMOBILE_VERSION }}
           gomobile init
 
       - name: Build AAR
@@ -188,5 +207,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: android-aar
-          path: dist/freeturn.aar
+          path: |
+            dist/freeturn.aar
+            dist/freeturn-sources.jar
           retention-days: 7
